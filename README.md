@@ -1,0 +1,238 @@
+# oidc-relying-party
+
+An independent relying-party layer on top of [`openidconnect`](https://crates.io/crates/openidconnect), not part of it.
+
+`openidconnect` verifies an ID token's signature, issuer, audience, expiry and nonce. This crate covers the rest of what a relying party has to check and call.
+
+## What it does
+
+- Discovery: fetches provider metadata once and validates every URL (http(s) only, a host, no userinfo, no https-to-http downgrade from the issuer). Exposes `end_session_endpoint`, `revocation_endpoint`, `introspection_endpoint` and `userinfo_endpoint`, and picks the token-endpoint client authentication from what the provider advertises.
+- JWKS cache: TTL with a floor, body cap, fetch timeout, one refetch on an unknown `kid` per cooldown, negative cache for unknown `kid`s, strict key selection (see below).
+- ID-token verification per OIDC Core 3.1.3.7 on top of `openidconnect`: `azp`, `at_hash`, optional `iat` and `auth_time` age limits, `email` only when verified, any other claim from the verified payload.
+- Bearer-token (JWT access token) verification with the same cache and key rules.
+- Authorization request with PKCE S256, `nonce` and `state`.
+- Code exchange and refresh; a refresh result is classified as refreshed, `invalid_grant`, ID token rejected (bad signature or a different `sub`), or transient.
+- Back-channel logout-token validation (Back-Channel Logout 1.0 §2.6).
+- RP-initiated logout URL (RP-Initiated Logout 1.0 §2) and RFC 7009 revocation.
+- Authorization-response error codes (RFC 6749 §4.1.2.1, OIDC Core 3.1.2.6) as an enum with an `Other` case that drops unknown text, and the RFC 9207 `iss` check (required when the provider advertises it).
+- Unverified header and payload decode, for routing and logging only.
+
+## What it doesn't do
+
+- No sessions, cookies, routes, database or framework integration.
+- No HTTP calls beyond discovery, JWKS, token exchange, refresh and revocation.
+- No `jti` replay store, `sid`-to-session mapping, PKCE verifier storage or discovery retry; those stay in the app.
+- No `openidconnect`, `oauth2` or `jsonwebtoken` type in the public API.
+
+## Usage
+
+```toml
+[dependencies]
+oidc-relying-party = "0.1"
+
+[dev-dependencies]
+oidc-relying-party = { version = "0.1", features = ["test-support"] }
+```
+
+### Discovery and the key cache
+
+```rust,no_run
+use oidc_relying_party::discovery::{discover, DiscoveryConfig};
+use oidc_relying_party::jwks::{JwksCache, JwksCacheConfig};
+
+# async fn run() -> oidc_relying_party::Result<()> {
+let http = reqwest::Client::new();
+let discovery = discover(&http, "https://idp.example", &DiscoveryConfig::default()).await?;
+let jwks = JwksCache::new(http.clone(), discovery.jwks_uri.clone(), JwksCacheConfig::default());
+jwks.prime().await?;
+# Ok(()) }
+```
+
+`discover` makes one attempt and doesn't retry.
+
+### Login
+
+```rust,no_run
+use oidc_relying_party::authorize::{build_authorization_request, login_scopes};
+use oidc_relying_party::id_token::{verify_id_token, IdTokenPolicy};
+use oidc_relying_party::token::exchange_code;
+use url::Url;
+
+# async fn run(
+#     http: &reqwest::Client,
+#     discovery: &oidc_relying_party::discovery::Discovery,
+#     jwks: &oidc_relying_party::jwks::JwksCache,
+# ) -> oidc_relying_party::Result<()> {
+let redirect_uri = Url::parse("https://app.example/callback").unwrap();
+let scopes = login_scopes(&[]); // openid email profile
+let request = build_authorization_request(discovery, "my-client", &redirect_uri, &scopes, &[])?;
+// Redirect the browser to request.url; keep request.state, request.nonce and
+// request.pkce_verifier for the callback.
+
+// In the callback, after checking the returned state:
+let code = "the code from the callback";
+let tokens = exchange_code(http, discovery, "my-client", Some("secret"), &redirect_uri, code, &request.pkce_verifier).await?;
+let policy = IdTokenPolicy::new("my-client");
+let claims = verify_id_token(
+    jwks,
+    discovery,
+    tokens.id_token.as_deref().unwrap(),
+    Some(&request.nonce),
+    Some(&tokens.access_token),
+    &policy,
+)
+.await?;
+let _subject = &claims.subject;
+let _email = claims.email.as_deref(); // only when email_verified was true
+let _orgs = claims.extra_claim("orgs"); // any claim, from the verified payload
+# Ok(()) }
+```
+
+### Refresh
+
+```rust,no_run
+use oidc_relying_party::token::{exchange_refresh_token, RefreshOutcome};
+
+# async fn run(
+#     http: &reqwest::Client,
+#     discovery: &oidc_relying_party::discovery::Discovery,
+#     jwks: &oidc_relying_party::jwks::JwksCache,
+#     policy: &oidc_relying_party::id_token::IdTokenPolicy,
+#     stored_refresh_token: &str,
+#     expected_subject: &str,
+# ) {
+match exchange_refresh_token(http, discovery, "my-client", Some("secret"), stored_refresh_token, jwks, policy, expected_subject).await {
+    RefreshOutcome::Refreshed(_tokens) => {
+        // store access_token, refresh_token (when rotated), expires_in
+    }
+    RefreshOutcome::InvalidGrant | RefreshOutcome::IdTokenRejected(_) => { /* end the session */ }
+    RefreshOutcome::Transient(_) => { /* keep the session, try again later */ }
+    _ => { /* as Transient */ }
+}
+# }
+```
+
+### Bearer tokens
+
+The audience is required. `refuse_id_token_shape` names the login client; a token with a `nonce` or `at_hash` claim, or an `aud` naming that client, is refused.
+
+```rust,no_run
+use oidc_relying_party::jwks::TokenPolicy;
+
+# async fn run(
+#     discovery: &oidc_relying_party::discovery::Discovery,
+#     jwks: &oidc_relying_party::jwks::JwksCache,
+#     bearer: &str,
+# ) -> oidc_relying_party::Result<()> {
+let policy = TokenPolicy {
+    refuse_id_token_shape: Some("my-client".into()),
+    ..TokenPolicy::new(&discovery.issuer, "https://api.example")
+};
+let claims: serde_json::Value = jwks.verify(bearer, &policy, &discovery.signing_algorithms).await?;
+# Ok(()) }
+```
+
+### Back-channel logout
+
+```rust,no_run
+use oidc_relying_party::logout_token::{validate_logout_token, LogoutTokenPolicy};
+
+# async fn run(
+#     discovery: &oidc_relying_party::discovery::Discovery,
+#     jwks: &oidc_relying_party::jwks::JwksCache,
+#     body: &str,
+# ) -> oidc_relying_party::Result<()> {
+let policy = LogoutTokenPolicy::new(&discovery.issuer, "my-client");
+let claims = validate_logout_token(jwks, &discovery.signing_algorithms, &policy, body).await?;
+// Reject a replayed claims.jti, then end the sessions matching claims.sid
+// (or every session of claims.sub when there is no sid).
+# Ok(()) }
+```
+
+### Logout at the provider, and revocation
+
+```rust,no_run
+use oidc_relying_party::discovery::ClientAuthMethod;
+use oidc_relying_party::end_session::{build_end_session_url, EndSessionRequest};
+use oidc_relying_party::revocation::revoke_refresh_token;
+
+# async fn run(
+#     http: &reqwest::Client,
+#     discovery: &oidc_relying_party::discovery::Discovery,
+#     id_token: &str,
+#     refresh_token: &str,
+# ) -> oidc_relying_party::Result<()> {
+if let Err(err) = revoke_refresh_token(http, discovery, "my-client", Some("secret"), discovery.token_endpoint_auth_method, refresh_token).await {
+    // best effort: log it, never block the logout on it
+    let _ = err;
+}
+let request = EndSessionRequest {
+    id_token_hint: Some(id_token),
+    client_id: Some("my-client"),
+    post_logout_redirect_uri: Some("https://app.example/"),
+    state: None,
+};
+match build_end_session_url(discovery, &request) {
+    Some(url) => { /* redirect the browser there */ let _ = url; }
+    None => { /* the provider has no end_session_endpoint: log out locally */ }
+}
+# Ok(()) }
+```
+
+### Error codes in the callback
+
+```rust
+use oidc_relying_party::auth_response::AuthorizationErrorCode;
+
+let code = AuthorizationErrorCode::parse("access_denied");
+assert_eq!(code, AuthorizationErrorCode::AccessDenied);
+assert_eq!(AuthorizationErrorCode::parse("<script>"), AuthorizationErrorCode::Other);
+```
+
+### Tests
+
+The `test-support` feature enables `oidc_relying_party::test_support`: `FakeIdp` (discovery and JWKS on a local port), RSA, EC and Ed25519 fixture keys, and the `sign_id_token` and `sign_logout_token` builders. Tests that use them need no network access.
+
+## Security behaviour
+
+Key selection, for every token kind:
+
+- Only RS256, PS256, ES256 and EdDSA, intersected with `id_token_signing_alg_values_supported`; RS256 alone when discovery lists none. HMAC and `none` are refused before any key is looked up.
+- The verifier is built with exactly one algorithm, the token header's, after the allow-list check.
+- A key with `use` other than `sig` never fits. A key with its own `alg` fits only that algorithm. The key type and curve must match the algorithm.
+- An Ed25519 key whose `x` is not 43 base64url characters is refused (`jsonwebtoken` panics on it).
+- With a `kid` in the header, the key with that `kid` must fit; there's no fallback to other keys. Without a `kid`, exactly one key in the set may fit.
+- An unknown `kid` triggers at most one refetch per cooldown; a `kid` still unknown after that is cached as negative for `negative_kid_ttl`.
+
+ID tokens, on top of `openidconnect`'s checks:
+
+- Extra audiences only when listed in `trusted_audiences`.
+- With more than one audience, `azp` is required and must equal the client id.
+- `at_hash` is checked when present and the access token is given.
+- With `max_age` set, `auth_time` must be present and no older than it. With `max_iat_age` set, `iat` must be no older than it. Either limit also refuses a timestamp more than 60 s in the future.
+- `email` is only returned when `email_verified` is `true`.
+- `extra_claim` reads the payload of the same string that was verified, decoded only after every check passed.
+
+Access tokens:
+
+- An empty audience is refused unless `skip_audience_check` is set (RFC 9700 §4.10.2).
+- With `refuse_id_token_shape` set, a token with `nonce` or `at_hash`, or whose `aud` names the login client, is refused after signature verification.
+
+Logout tokens, on top of the signature:
+
+- `typ`, when present, must be `logout+jwt`, `application/logout+jwt` or `jwt` (case-insensitive).
+- `iss` must equal the issuer as one string; `aud` must contain the client id, as a string or an array.
+- `iat` within 300 s of now by default. `exp` is checked when present and not required, because Ory Hydra omits it; the `iat` window and the app's `jti` store bound replay.
+- `events` must carry the back-channel logout event as a JSON object.
+- Any `nonce` member, `null` included, is refused.
+- At least one of `sub` and `sid`, with empty strings counting as absent; `jti` required.
+
+Errors never carry token contents or a provider's response body.
+
+## MSRV
+
+Rust 1.93.
+
+## Licence
+
+MIT OR Apache-2.0, at your option.
