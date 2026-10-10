@@ -1,8 +1,6 @@
 # oidc-relying-party
 
-An independent relying-party layer on top of [`openidconnect`](https://crates.io/crates/openidconnect), not part of it.
-
-`openidconnect` verifies an ID token's signature, issuer, audience, expiry and nonce. This crate covers the rest of what a relying party has to check and call.
+[`openidconnect`](https://crates.io/crates/openidconnect) verifies an ID token's signature, issuer, audience, expiry and nonce. A relying party has to check and call a fair bit more than that: `azp`, `at_hash`, key selection from the JWKS, refresh outcomes, back-channel logout tokens, revocation. This crate handles that part, on top of `openidconnect`.
 
 ## What it does
 
@@ -19,10 +17,9 @@ An independent relying-party layer on top of [`openidconnect`](https://crates.io
 
 ## What it doesn't do
 
-- No sessions, cookies, routes, database or framework integration.
-- No HTTP calls beyond discovery, JWKS, token exchange, refresh and revocation.
-- No `jti` replay store, `sid`-to-session mapping, PKCE verifier storage or discovery retry; those stay in the app.
-- No `openidconnect`, `oauth2` or `jsonwebtoken` type in the public API.
+Sessions, cookies, routes, storage and framework glue stay in your app. That includes the `jti` replay store, the `sid`-to-session mapping, PKCE verifier storage and any discovery retry.
+
+The only HTTP calls it makes are discovery, JWKS, token exchange, refresh and revocation. No `openidconnect`, `oauth2` or `jsonwebtoken` type shows up in the public API, so you can upgrade those without touching your code.
 
 ## Usage
 
@@ -48,7 +45,7 @@ jwks.prime().await?;
 # Ok(()) }
 ```
 
-`discover` makes one attempt and doesn't retry.
+`discover` makes one attempt; retrying is up to you.
 
 ### Login
 
@@ -114,7 +111,7 @@ match exchange_refresh_token(http, discovery, "my-client", Some("secret"), store
 
 ### Bearer tokens
 
-The audience is required. `refuse_id_token_shape` names the login client; a token with a `nonce` or `at_hash` claim, or an `aud` naming that client, is refused.
+The audience is required. Set `refuse_id_token_shape` to your login client, and an ID token sent as a bearer token gets refused: anything with a `nonce` or `at_hash` claim, or an `aud` naming that client.
 
 ```rust,no_run
 use oidc_relying_party::jwks::TokenPolicy;
@@ -191,9 +188,11 @@ assert_eq!(AuthorizationErrorCode::parse("<script>"), AuthorizationErrorCode::Ot
 
 ### Tests
 
-The `test-support` feature enables `oidc_relying_party::test_support`: `FakeIdp` (discovery and JWKS on a local port), RSA, EC and Ed25519 fixture keys, and the `sign_id_token` and `sign_logout_token` builders. Tests that use them need no network access.
+The `test-support` feature enables `oidc_relying_party::test_support`: `FakeIdp` (discovery and JWKS on a local port), RSA, EC and Ed25519 fixture keys, and the `sign_id_token` and `sign_logout_token` builders. Tests that use them run without network access.
 
 ## Security behaviour
+
+Here's what gets checked, and refused.
 
 Key selection, for every token kind:
 
