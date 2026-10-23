@@ -201,6 +201,7 @@ pub struct FakeIdp {
     server: mockito::ServerGuard,
     algs: Vec<SigningAlgorithm>,
     discovery: mockito::Mock,
+    jwks: mockito::Mock,
 }
 
 impl FakeIdp {
@@ -208,17 +209,13 @@ impl FakeIdp {
     /// `extra_discovery`'s members merged over the defaults.
     pub async fn start(algs: &[SigningAlgorithm], jwks: &Value, extra_discovery: Value) -> Self {
         let mut server = mockito::Server::new_async().await;
-        server
-            .mock("GET", JWKS_PATH)
-            .with_header("content-type", "application/json")
-            .with_body(jwks.to_string())
-            .create_async()
-            .await;
+        let jwks = mount_jwks(&mut server, jwks).await;
         let discovery = mount_discovery(&mut server, algs, &extra_discovery).await;
         Self {
             server,
             algs: algs.to_vec(),
             discovery,
+            jwks,
         }
     }
 
@@ -226,6 +223,24 @@ impl FakeIdp {
     pub async fn set_discovery(&mut self, extra_discovery: Value) {
         self.discovery.remove_async().await;
         self.discovery = mount_discovery(&mut self.server, &self.algs, &extra_discovery).await;
+    }
+
+    /// Answers discovery requests with `status` and an empty body until
+    /// [`Self::set_discovery`] mounts a document again.
+    pub async fn fail_discovery(&mut self, status: usize) {
+        self.discovery.remove_async().await;
+        self.discovery = self
+            .server
+            .mock("GET", DISCOVERY_PATH)
+            .with_status(status)
+            .create_async()
+            .await;
+    }
+
+    /// Replaces the key set served on [`JWKS_PATH`].
+    pub async fn set_jwks(&mut self, jwks: &Value) {
+        self.jwks.remove_async().await;
+        self.jwks = mount_jwks(&mut self.server, jwks).await;
     }
 
     /// The issuer the default discovery document advertises.
@@ -256,6 +271,15 @@ impl FakeIdp {
     pub fn server(&mut self) -> &mut mockito::ServerGuard {
         &mut self.server
     }
+}
+
+async fn mount_jwks(server: &mut mockito::ServerGuard, jwks: &Value) -> mockito::Mock {
+    server
+        .mock("GET", JWKS_PATH)
+        .with_header("content-type", "application/json")
+        .with_body(jwks.to_string())
+        .create_async()
+        .await
 }
 
 async fn mount_discovery(
@@ -352,5 +376,20 @@ mod tests {
             .await;
         let doc = get(format!("{}{DISCOVERY_PATH}", idp.url())).await;
         assert_eq!(doc["end_session_endpoint"], logout);
+
+        idp.set_jwks(&jwks(&[ec_key()])).await;
+        assert_eq!(get(idp.jwks_url()).await, jwks(&[ec_key()]));
+
+        idp.fail_discovery(503).await;
+        let status = http
+            .get(format!("{}{DISCOVERY_PATH}", idp.url()))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status.as_u16(), 503);
+        idp.set_discovery(json!({})).await;
+        let doc = get(format!("{}{DISCOVERY_PATH}", idp.url())).await;
+        assert_eq!(doc["issuer"], idp.issuer());
     }
 }

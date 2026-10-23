@@ -163,9 +163,15 @@ pub struct JwksCache {
     inner: Arc<Inner>,
 }
 
+/// Where keys are fetched from; `stale` until a fetch from `uri` has been stored.
+struct Source {
+    uri: Url,
+    stale: bool,
+}
+
 struct Inner {
     http: reqwest::Client,
-    jwks_uri: Url,
+    source: Mutex<Source>,
     config: JwksCacheConfig,
     snapshot: RwLock<Option<Arc<Snapshot>>>,
     fetch_lock: tokio::sync::Mutex<()>,
@@ -191,7 +197,10 @@ impl JwksCache {
         Self {
             inner: Arc::new(Inner {
                 http,
-                jwks_uri,
+                source: Mutex::new(Source {
+                    uri: jwks_uri,
+                    stale: false,
+                }),
                 config,
                 snapshot: RwLock::new(None),
                 fetch_lock: tokio::sync::Mutex::new(()),
@@ -210,6 +219,25 @@ impl JwksCache {
     pub async fn prime(&self) -> Result<()> {
         let _guard = self.inner.fetch_lock.lock().await;
         self.fetch().await.map(drop)
+    }
+
+    /// The URL keys are fetched from.
+    pub(crate) fn jwks_uri(&self) -> Url {
+        self.inner.source.lock().uri.clone()
+    }
+
+    /// Points the cache at `uri`. The current key set stays in use until the
+    /// next check, which fetches from the new URL; an equal URL changes nothing.
+    pub(crate) fn set_jwks_uri(&self, uri: Url) {
+        let mut source = self.inner.source.lock();
+        if source.uri == uri {
+            return;
+        }
+        source.uri = uri;
+        source.stale = true;
+        drop(source);
+        self.inner.negative_kids.lock().clear();
+        *self.inner.last_fetch_attempt.lock() = None;
     }
 
     /// Verifies `token`'s signature against the provider's keys and applies `policy`.
@@ -318,7 +346,7 @@ impl JwksCache {
                 }
             }
             Err(err) => {
-                tracing::warn!(error = %err, url = %self.inner.jwks_uri, "JWKS fetch failed");
+                tracing::warn!(error = %err, url = %self.jwks_uri(), "JWKS fetch failed");
             }
         }
     }
@@ -327,9 +355,10 @@ impl JwksCache {
         if kid.is_some_and(|kid| self.negative_kid_fresh(kid)) {
             return false;
         }
-        let stale = self.snapshot().is_none_or(|s| {
-            s.fetched_at.elapsed() > self.inner.config.ttl || kid.is_some_and(|k| !s.has_kid(k))
-        });
+        let stale = self.inner.source.lock().stale
+            || self.snapshot().is_none_or(|s| {
+                s.fetched_at.elapsed() > self.inner.config.ttl || kid.is_some_and(|k| !s.has_kid(k))
+            });
         stale && !self.in_cooldown()
     }
 
@@ -366,11 +395,12 @@ impl JwksCache {
     /// Callers hold `fetch_lock`.
     async fn fetch(&self) -> Result<Arc<Snapshot>> {
         *self.inner.last_fetch_attempt.lock() = Some(Instant::now());
+        let uri = self.jwks_uri();
         let max = self.inner.config.max_body_bytes;
         let mut resp = self
             .inner
             .http
-            .get(self.inner.jwks_uri.clone())
+            .get(uri.clone())
             .timeout(self.inner.config.fetch_timeout)
             .send()
             .await
@@ -394,14 +424,20 @@ impl JwksCache {
             }
             body.extend_from_slice(&chunk);
         }
-        self.store(&body)
+        self.store(&body, Some(&uri))
     }
 
-    fn store(&self, body: &[u8]) -> Result<Arc<Snapshot>> {
+    /// `fetched_from` is the URL the body came from; a set fetched from a URL the
+    /// cache has since moved away from leaves it stale so the next check refetches.
+    fn store(&self, body: &[u8], fetched_from: Option<&Url>) -> Result<Arc<Snapshot>> {
         let snapshot = Arc::new(parse_jwks(body)?);
         *self.inner.snapshot.write() = Some(Arc::clone(&snapshot));
         // Negatives from the previous set may be stale against a rotated one.
         self.inner.negative_kids.lock().clear();
+        let mut source = self.inner.source.lock();
+        if fetched_from.is_none_or(|uri| *uri == source.uri) {
+            source.stale = false;
+        }
         Ok(snapshot)
     }
 
@@ -413,7 +449,7 @@ impl JwksCache {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(docsrs, doc(cfg(feature = "test-support")))]
     pub fn prime_raw(&self, json: &str) -> Result<()> {
-        self.store(json.as_bytes()).map(drop)
+        self.store(json.as_bytes(), None).map(drop)
     }
 
     /// Disarms the refetch cooldown so the next miss fetches.
@@ -820,6 +856,89 @@ mod tests {
             assert!(!task.await.unwrap());
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn set_jwks_uri_same_url_changes_nothing() {
+        let (url, hits) = spawn_counting_jwks_server(&[FAKE_RSA_BODY]);
+        let cache = cache(&url);
+        assert!(knows(&cache, "k1").await);
+        cache.reset_cooldown();
+        assert!(!knows(&cache, "ghost").await, "arms a negative entry");
+        assert!(cache.negative_kid_fresh("ghost"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        cache.set_jwks_uri(Url::parse(&url).unwrap());
+        assert_eq!(cache.jwks_uri().as_str(), url);
+        assert!(!cache.inner.source.lock().stale);
+        assert!(cache.in_cooldown(), "cooldown is kept");
+        assert!(cache.negative_kid_fresh("ghost"), "negative entry is kept");
+        assert!(!cache.needs_fetch(Some("k1")));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn set_jwks_uri_moves_the_source_and_keeps_the_old_keys_until_fetched() {
+        const OTHER: &str = r#"{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"k2","n":"AQAB","e":"AQAB"}]}"#;
+        let (old_url, old_hits) = spawn_counting_jwks_server(&[FAKE_RSA_BODY]);
+        let (new_url, new_hits) = spawn_counting_jwks_server(&[OTHER]);
+        let cache = cache(&old_url);
+        assert!(knows(&cache, "k1").await);
+        cache.reset_cooldown();
+        assert!(!knows(&cache, "ghost").await);
+        assert!(cache.negative_kid_fresh("ghost"));
+        assert!(cache.in_cooldown());
+
+        cache.set_jwks_uri(Url::parse(&new_url).unwrap());
+        assert_eq!(cache.jwks_uri().as_str(), new_url);
+        assert!(cache.inner.source.lock().stale);
+        assert!(!cache.in_cooldown(), "cooldown is cleared");
+        assert!(!cache.negative_kid_fresh("ghost"), "negatives are cleared");
+        assert!(
+            cache.snapshot().is_some_and(|s| s.has_kid("k1")),
+            "old set stays until the new one is fetched"
+        );
+        assert!(cache.needs_fetch(Some("k1")), "a known kid still refetches");
+
+        assert!(knows(&cache, "k2").await);
+        assert!(!cache.inner.source.lock().stale);
+        assert!(!knows(&cache, "k1").await);
+        assert_eq!(old_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(new_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn store_from_a_superseded_url_stays_stale() {
+        let old = Url::parse("http://127.0.0.1:1/old").unwrap();
+        let new = Url::parse("http://127.0.0.1:1/new").unwrap();
+        let cache = JwksCache::new(
+            reqwest::Client::new(),
+            old.clone(),
+            JwksCacheConfig::default(),
+        );
+        cache.set_jwks_uri(new.clone());
+        assert!(cache.inner.source.lock().stale);
+
+        cache
+            .store(FAKE_RSA_BODY.as_bytes(), Some(&old))
+            .expect("body parses");
+        assert!(
+            cache.inner.source.lock().stale,
+            "a fetch that started before the move does not satisfy it"
+        );
+        assert!(cache.snapshot().is_some_and(|s| s.has_kid("k1")));
+
+        cache
+            .store(FAKE_RSA_BODY.as_bytes(), Some(&new))
+            .expect("body parses");
+        assert!(!cache.inner.source.lock().stale);
+
+        cache.set_jwks_uri(old);
+        cache.prime_raw(FAKE_RSA_BODY).unwrap();
+        assert!(
+            !cache.inner.source.lock().stale,
+            "prime_raw sets the current set"
+        );
     }
 
     #[test]

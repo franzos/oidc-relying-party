@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.0] - 2026-10-23
+
+### Added
+- `DiscoveryHandle`: provider metadata re-fetched on a TTL, the last good document kept on failure, a differing `issuer` refused, the signing-algorithm set re-derived and the JWKS cache re-pointed when `jwks_uri` moves
+- `FakeIdp::fail_discovery` and `FakeIdp::set_jwks` in `test-support`
+
 ## [0.1.0] - 2026-10-04
 
 ### Added

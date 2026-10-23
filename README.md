@@ -4,7 +4,7 @@
 
 ## What it does
 
-- Discovery: fetches provider metadata once and validates every URL (http(s) only, a host, no userinfo, no https-to-http downgrade from the issuer). Exposes `end_session_endpoint`, `revocation_endpoint`, `introspection_endpoint` and `userinfo_endpoint`, and picks the token-endpoint client authentication from what the provider advertises.
+- Discovery: fetches provider metadata and validates every URL (http(s) only, a host, no userinfo, no https-to-http downgrade from the issuer). Exposes `end_session_endpoint`, `revocation_endpoint`, `introspection_endpoint` and `userinfo_endpoint`, and picks the token-endpoint client authentication from what the provider advertises. `DiscoveryHandle` re-fetches on a TTL (24 h by default, 60 s floor), swaps the document atomically, keeps the last good one when a fetch fails or the advertised `issuer` differs, re-derives the signing-algorithm set and re-points the JWKS cache when `jwks_uri` moves.
 - JWKS cache: TTL with a floor, body cap, fetch timeout, one refetch on an unknown `kid` per cooldown, negative cache for unknown `kid`s, strict key selection (see below).
 - ID-token verification per OIDC Core 3.1.3.7 on top of `openidconnect`: `azp`, `at_hash`, optional `iat` and `auth_time` age limits, `email` only when verified, any other claim from the verified payload.
 - Bearer-token (JWT access token) verification with the same cache and key rules.
@@ -17,7 +17,7 @@
 
 ## What it doesn't do
 
-Sessions, cookies, routes, storage and framework glue stay in your app. That includes the `jti` replay store, the `sid`-to-session mapping, PKCE verifier storage and any discovery retry.
+Sessions, cookies, routes, storage and framework glue stay in your app. That includes the `jti` replay store, the `sid`-to-session mapping, PKCE verifier storage and the startup retry when the first discovery fails.
 
 The only HTTP calls it makes are discovery, JWKS, token exchange, refresh and revocation. No `openidconnect`, `oauth2` or `jsonwebtoken` type shows up in the public API, so you can upgrade those without touching your code.
 
@@ -25,27 +25,33 @@ The only HTTP calls it makes are discovery, JWKS, token exchange, refresh and re
 
 ```toml
 [dependencies]
-oidc-relying-party = "0.1"
+oidc-relying-party = "0.2"
 
 [dev-dependencies]
-oidc-relying-party = { version = "0.1", features = ["test-support"] }
+oidc-relying-party = { version = "0.2", features = ["test-support"] }
 ```
 
 ### Discovery and the key cache
 
 ```rust,no_run
-use oidc_relying_party::discovery::{discover, DiscoveryConfig};
-use oidc_relying_party::jwks::{JwksCache, JwksCacheConfig};
+use oidc_relying_party::discovery::{DiscoveryHandle, DiscoveryHandleConfig};
 
 # async fn run() -> oidc_relying_party::Result<()> {
 let http = reqwest::Client::new();
-let discovery = discover(&http, "https://idp.example", &DiscoveryConfig::default()).await?;
-let jwks = JwksCache::new(http.clone(), discovery.jwks_uri.clone(), JwksCacheConfig::default());
-jwks.prime().await?;
+let handle = DiscoveryHandle::connect(http, "https://idp.example", DiscoveryHandleConfig::default()).await?;
+handle.jwks().prime().await?;
+
+let refresher = handle.clone();
+tokio::spawn(async move { refresher.run_refresh().await });
+
+// Per request: the current document and the cache that follows it.
+let discovery = handle.current();
+let jwks = handle.jwks();
+# let _ = (discovery, jwks);
 # Ok(()) }
 ```
 
-`discover` makes one attempt; retrying is up to you.
+`connect` makes one discovery attempt and returns its error; retrying at startup is up to you. `run_refresh` never returns: it re-fetches after `ttl` (24 h by default) and, after a failed fetch, again after `min_ttl` (60 s). The one-shot `discover` and `JwksCache::new` stay available when you don't want a background refresh.
 
 ### Login
 

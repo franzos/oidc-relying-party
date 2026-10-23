@@ -1,9 +1,15 @@
-//! Provider metadata fetch and validation.
+//! Provider metadata fetch and validation, and a handle that keeps it current.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::algorithms::{allowed_signing_algorithms, SigningAlgorithm};
+use crate::jwks::{JwksCache, JwksCacheConfig};
 use crate::{Error, Result};
 
 /// Token-endpoint client authentication method.
@@ -186,6 +192,187 @@ pub async fn discover(
     })
 }
 
+/// Options for [`DiscoveryHandle::connect`].
+#[derive(Clone, Debug)]
+pub struct DiscoveryHandleConfig {
+    /// Options applied to every discovery fetch.
+    pub discovery: DiscoveryConfig,
+    /// Tuning for the key cache the handle owns.
+    pub jwks: JwksCacheConfig,
+    /// Time between two successful discovery refreshes.
+    pub ttl: Duration,
+    /// Lower bound applied to `ttl`, and the wait before retrying a failed refresh.
+    pub min_ttl: Duration,
+}
+
+impl Default for DiscoveryHandleConfig {
+    fn default() -> Self {
+        Self {
+            discovery: DiscoveryConfig::default(),
+            jwks: JwksCacheConfig::default(),
+            ttl: Duration::from_secs(24 * 60 * 60),
+            min_ttl: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Provider metadata kept current by periodic re-discovery. Cheap to clone.
+///
+/// [`Self::current`] returns the last document that passed validation. A refresh
+/// that fails, or that yields a document whose `issuer` differs from the
+/// configured one, leaves the current document in place. The key cache follows
+/// `jwks_uri` when it moves.
+#[derive(Clone)]
+pub struct DiscoveryHandle {
+    inner: Arc<HandleInner>,
+}
+
+impl std::fmt::Debug for DiscoveryHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveryHandle")
+            .field("issuer", &self.inner.issuer)
+            .field("ttl", &self.inner.ttl)
+            .field("failing", &self.inner.failing.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+struct HandleInner {
+    http: reqwest::Client,
+    issuer: String,
+    config: DiscoveryConfig,
+    ttl: Duration,
+    min_ttl: Duration,
+    current: RwLock<Arc<Discovery>>,
+    jwks: JwksCache,
+    failing: AtomicBool,
+}
+
+impl DiscoveryHandle {
+    /// Discovers `issuer` once and builds the key cache for its `jwks_uri`.
+    ///
+    /// A `ttl` below `min_ttl` is raised to `min_ttl`. Nothing is spawned; call
+    /// [`Self::run_refresh`] from a task to keep the document current.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`discover`] fails with; nothing is retried.
+    pub async fn connect(
+        http: reqwest::Client,
+        issuer: &str,
+        config: DiscoveryHandleConfig,
+    ) -> Result<Self> {
+        let discovery = discover(&http, issuer, &config.discovery).await?;
+        let jwks = JwksCache::new(http.clone(), discovery.jwks_uri.clone(), config.jwks);
+        let ttl = if config.ttl < config.min_ttl {
+            tracing::warn!(
+                configured_secs = config.ttl.as_secs(),
+                floor_secs = config.min_ttl.as_secs(),
+                issuer,
+                "discovery refresh TTL below its floor, using the floor",
+            );
+            config.min_ttl
+        } else {
+            config.ttl
+        };
+        Ok(Self {
+            inner: Arc::new(HandleInner {
+                http,
+                issuer: issuer.to_owned(),
+                config: config.discovery,
+                ttl,
+                min_ttl: config.min_ttl,
+                current: RwLock::new(Arc::new(discovery)),
+                jwks,
+                failing: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// A handle over `discovery` and `jwks` as given, with default refresh settings.
+    ///
+    /// [`Self::refresh`] runs discovery against `discovery.issuer`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "test-support")))]
+    #[must_use]
+    pub fn fixed(discovery: Discovery, jwks: JwksCache) -> Self {
+        let config = DiscoveryHandleConfig::default();
+        Self {
+            inner: Arc::new(HandleInner {
+                http: reqwest::Client::new(),
+                issuer: discovery.issuer.clone(),
+                config: config.discovery,
+                ttl: config.ttl,
+                min_ttl: config.min_ttl,
+                current: RwLock::new(Arc::new(discovery)),
+                jwks,
+                failing: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// The last validated document.
+    #[must_use]
+    pub fn current(&self) -> Arc<Discovery> {
+        Arc::clone(&self.inner.current.read())
+    }
+
+    /// The configured issuer.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.inner.issuer
+    }
+
+    /// The key cache, pointed at the current document's `jwks_uri`.
+    #[must_use]
+    pub fn jwks(&self) -> JwksCache {
+        self.inner.jwks.clone()
+    }
+
+    /// Re-fetches discovery and swaps in the document when it validates.
+    ///
+    /// The first failure after a success is logged at warn, later ones at debug,
+    /// and the recovery at info.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`discover`] fails with; the current document is kept.
+    pub async fn refresh(&self) -> Result<()> {
+        let inner = &self.inner;
+        match discover(&inner.http, &inner.issuer, &inner.config).await {
+            Ok(fresh) => {
+                inner.jwks.set_jwks_uri(fresh.jwks_uri.clone());
+                *inner.current.write() = Arc::new(fresh);
+                if inner.failing.swap(false, Ordering::AcqRel) {
+                    tracing::info!(issuer = %inner.issuer, "discovery refresh recovered");
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if inner.failing.swap(true, Ordering::AcqRel) {
+                    tracing::debug!(error = %err, issuer = %inner.issuer, "discovery refresh still failing");
+                } else {
+                    tracing::warn!(error = %err, issuer = %inner.issuer, "discovery refresh failed, keeping the current document");
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Refreshes forever: after `ttl` following a success, after `min_ttl`
+    /// following a failure. Never returns; spawn it.
+    pub async fn run_refresh(&self) {
+        let mut wait = self.inner.ttl;
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = match self.refresh().await {
+                Ok(()) => self.inner.ttl,
+                Err(_) => self.inner.min_ttl,
+            };
+        }
+    }
+}
+
 /// An absolute https URL, or http when `allow_http`, with a host and no userinfo.
 fn validate_url(raw: &str, allow_http: bool) -> Option<Url> {
     let parsed = Url::parse(raw.trim()).ok()?;
@@ -228,7 +415,10 @@ fn resolve_token_auth_method(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{jwks, FakeIdp};
+    use crate::jwks::TokenPolicy;
+    use crate::test_support::{
+        ec_key, id_token_claims, jwks, rsa_key, sign_id_token, FakeIdp, FixtureKey,
+    };
     use serde_json::{json, Value};
 
     fn strs(v: &[&str]) -> Vec<String> {
@@ -578,5 +768,349 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::InvalidUrl(_)), "{err}");
+    }
+
+    const CLIENT_ID: &str = "client-1";
+
+    async fn rsa_idp(algs: &[SigningAlgorithm]) -> FakeIdp {
+        FakeIdp::start(algs, &jwks(&[rsa_key()]), json!({})).await
+    }
+
+    async fn connect(idp: &FakeIdp, config: DiscoveryHandleConfig) -> DiscoveryHandle {
+        DiscoveryHandle::connect(reqwest::Client::new(), &idp.issuer(), config)
+            .await
+            .unwrap()
+    }
+
+    fn failing(handle: &DiscoveryHandle) -> bool {
+        handle.inner.failing.load(Ordering::Acquire)
+    }
+
+    fn end_session(issuer: &str, name: &str) -> Value {
+        json!({ "end_session_endpoint": format!("{issuer}/{name}") })
+    }
+
+    fn has_end_session(handle: &DiscoveryHandle, name: &str) -> bool {
+        handle
+            .current()
+            .end_session_endpoint
+            .as_ref()
+            .is_some_and(|url| url.path() == format!("/{name}"))
+    }
+
+    async fn verify_with(handle: &DiscoveryHandle, key: &FixtureKey) -> Result<Value> {
+        let discovery = handle.current();
+        let claims = id_token_claims(&discovery.issuer, CLIENT_ID, "alice", "nonce");
+        let token = sign_id_token(key, Some(key.kid()), &claims);
+        handle
+            .jwks()
+            .verify(
+                &token,
+                &TokenPolicy::new(&discovery.issuer, CLIENT_ID),
+                &discovery.signing_algorithms,
+            )
+            .await
+    }
+
+    async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what} did not happen within 2 s");
+    }
+
+    #[test]
+    fn handle_is_clone_send_and_sync() {
+        fn assert_shared<T: Clone + Send + Sync + 'static>() {}
+        assert_shared::<DiscoveryHandle>();
+    }
+
+    #[tokio::test]
+    async fn handle_connect_serves_the_document_and_the_key_cache() {
+        let idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+
+        assert_eq!(handle.issuer(), idp.issuer());
+        let discovery = handle.current();
+        assert_eq!(discovery.issuer, idp.issuer());
+        assert_eq!(discovery.jwks_uri.as_str(), idp.jwks_url());
+        assert_eq!(handle.jwks().jwks_uri().as_str(), idp.jwks_url());
+        assert_eq!(handle.inner.ttl, Duration::from_secs(24 * 60 * 60));
+        assert!(!failing(&handle));
+
+        handle.jwks().prime().await.unwrap();
+        verify_with(&handle, &rsa_key()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_connect_makes_one_attempt() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        idp.fail_discovery(503).await;
+        let err = DiscoveryHandle::connect(
+            reqwest::Client::new(),
+            &idp.issuer(),
+            DiscoveryHandleConfig::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Discovery(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn handle_fixed_serves_the_given_document_and_cache() {
+        let idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let http = reqwest::Client::new();
+        let discovery = discover(&http, &idp.issuer(), &DiscoveryConfig::default())
+            .await
+            .unwrap();
+        let cache = JwksCache::new(
+            http,
+            Url::parse("http://127.0.0.1:1/jwks").unwrap(),
+            JwksCacheConfig::default(),
+        );
+        let handle = DiscoveryHandle::fixed(discovery, cache.clone());
+
+        assert_eq!(handle.issuer(), idp.issuer());
+        assert_eq!(handle.current().issuer, idp.issuer());
+        cache.prime_raw(&jwks(&[rsa_key()]).to_string()).unwrap();
+        verify_with(&handle, &rsa_key()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_swaps_a_rotated_document() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let before = handle.current();
+        assert!(before.end_session_endpoint.is_none());
+
+        idp.set_discovery(end_session(&idp.issuer(), "logout"))
+            .await;
+        handle.refresh().await.unwrap();
+
+        let after = handle.current();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(has_end_session(&handle, "logout"));
+        assert!(
+            before.end_session_endpoint.is_none(),
+            "old Arc is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_moves_the_key_cache_with_jwks_uri() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256, SigningAlgorithm::Es256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        verify_with(&handle, &rsa_key()).await.unwrap();
+
+        let mut other = mockito::Server::new_async().await;
+        other
+            .mock("GET", "/keys")
+            .with_body(jwks(&[ec_key()]).to_string())
+            .create_async()
+            .await;
+        let moved = format!("{}/keys", other.url());
+        idp.set_discovery(json!({ "jwks_uri": moved })).await;
+        handle.refresh().await.unwrap();
+
+        assert_eq!(handle.current().jwks_uri.as_str(), moved);
+        assert_eq!(handle.jwks().jwks_uri().as_str(), moved);
+        verify_with(&handle, &ec_key()).await.unwrap();
+        let err = verify_with(&handle, &rsa_key()).await.unwrap_err();
+        assert!(matches!(err, Error::Key(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_with_the_same_jwks_uri_keeps_the_key_set() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256, SigningAlgorithm::Es256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        verify_with(&handle, &rsa_key()).await.unwrap();
+
+        idp.set_jwks(&jwks(&[ec_key()])).await;
+        idp.set_discovery(end_session(&idp.issuer(), "logout"))
+            .await;
+        handle.refresh().await.unwrap();
+
+        assert!(has_end_session(&handle, "logout"));
+        assert_eq!(handle.jwks().jwks_uri().as_str(), idp.jwks_url());
+        verify_with(&handle, &rsa_key())
+            .await
+            .expect("no refetch, so the RSA key is still the current set");
+
+        handle.jwks().reset_cooldown();
+        verify_with(&handle, &ec_key())
+            .await
+            .expect("a kid miss fetches the served set");
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_refuses_an_issuer_mismatch_and_keeps_the_document() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let before = handle.current();
+
+        idp.set_discovery(json!({ "issuer": "https://evil.example.com" }))
+            .await;
+        let err = handle.refresh().await.unwrap_err();
+
+        assert!(matches!(err, Error::Discovery(_)), "{err}");
+        assert!(!err.to_string().contains("evil.example.com"), "{err}");
+        assert!(Arc::ptr_eq(&before, &handle.current()));
+        assert!(failing(&handle));
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_refuses_a_bad_jwks_uri_and_keeps_the_cache() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let before = handle.current();
+
+        idp.set_discovery(json!({ "jwks_uri": "data:application/json,{}" }))
+            .await;
+        let err = handle.refresh().await.unwrap_err();
+
+        assert!(matches!(err, Error::InvalidUrl(_)), "{err}");
+        assert!(Arc::ptr_eq(&before, &handle.current()));
+        assert_eq!(handle.jwks().jwks_uri().as_str(), idp.jwks_url());
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_refuses_a_symmetric_only_algorithm_set() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let before = handle.current();
+
+        idp.set_discovery(json!({ "id_token_signing_alg_values_supported": ["HS256"] }))
+            .await;
+        let err = handle.refresh().await.unwrap_err();
+
+        assert!(matches!(err, Error::Discovery(_)), "{err}");
+        assert!(Arc::ptr_eq(&before, &handle.current()));
+        assert_eq!(
+            handle.current().signing_algorithms,
+            vec![SigningAlgorithm::Rs256]
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_rederives_the_algorithm_set() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        assert_eq!(
+            handle.current().signing_algorithms,
+            vec![SigningAlgorithm::Rs256]
+        );
+
+        idp.set_discovery(
+            json!({ "id_token_signing_alg_values_supported": ["RS256", "ES256", "HS256"] }),
+        )
+        .await;
+        handle.refresh().await.unwrap();
+
+        assert_eq!(
+            handle.current().signing_algorithms,
+            vec![SigningAlgorithm::Rs256, SigningAlgorithm::Es256]
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_recovers_after_a_server_error() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let before = handle.current();
+
+        idp.fail_discovery(500).await;
+        let err = handle.refresh().await.unwrap_err();
+        assert!(matches!(err, Error::Discovery(_)), "{err}");
+        assert!(Arc::ptr_eq(&before, &handle.current()));
+        assert!(failing(&handle));
+
+        idp.set_discovery(end_session(&idp.issuer(), "logout"))
+            .await;
+        handle.refresh().await.unwrap();
+        assert!(!failing(&handle));
+        assert!(has_end_session(&handle, "logout"));
+    }
+
+    #[tokio::test]
+    async fn handle_failing_flag_flips_once_per_outage() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+
+        idp.fail_discovery(500).await;
+        handle.refresh().await.unwrap_err();
+        assert!(failing(&handle));
+        handle.refresh().await.unwrap_err();
+        assert!(failing(&handle), "stays set through the outage");
+
+        idp.set_discovery(json!({})).await;
+        handle.refresh().await.unwrap();
+        assert!(!failing(&handle));
+        handle.refresh().await.unwrap();
+        assert!(!failing(&handle), "stays clear while healthy");
+
+        idp.fail_discovery(502).await;
+        handle.refresh().await.unwrap_err();
+        assert!(failing(&handle), "a new outage sets it again");
+    }
+
+    #[tokio::test]
+    async fn handle_ttl_below_the_floor_is_raised() {
+        let idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(
+            &idp,
+            DiscoveryHandleConfig {
+                ttl: Duration::from_secs(1),
+                ..DiscoveryHandleConfig::default()
+            },
+        )
+        .await;
+        assert_eq!(handle.inner.ttl, Duration::from_secs(60));
+        assert_eq!(handle.inner.min_ttl, Duration::from_secs(60));
+
+        let handle = connect(
+            &idp,
+            DiscoveryHandleConfig {
+                ttl: Duration::from_millis(50),
+                min_ttl: Duration::from_millis(10),
+                ..DiscoveryHandleConfig::default()
+            },
+        )
+        .await;
+        assert_eq!(handle.inner.ttl, Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn handle_run_refresh_follows_the_ttl_and_retries_after_a_failure() {
+        let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
+        let handle = connect(
+            &idp,
+            DiscoveryHandleConfig {
+                ttl: Duration::from_millis(50),
+                min_ttl: Duration::from_millis(20),
+                ..DiscoveryHandleConfig::default()
+            },
+        )
+        .await;
+        let driver = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.run_refresh().await })
+        };
+
+        idp.set_discovery(end_session(&idp.issuer(), "first")).await;
+        wait_for("the first refresh", || has_end_session(&handle, "first")).await;
+
+        idp.fail_discovery(500).await;
+        wait_for("the failure to be noticed", || failing(&handle)).await;
+        assert!(has_end_session(&handle, "first"), "last good document kept");
+
+        idp.set_discovery(end_session(&idp.issuer(), "second"))
+            .await;
+        wait_for("the recovery", || has_end_session(&handle, "second")).await;
+        assert!(!failing(&handle));
+
+        driver.abort();
     }
 }
