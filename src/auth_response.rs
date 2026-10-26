@@ -146,6 +146,7 @@ mod tests {
             signing_algorithms: vec![SigningAlgorithm::Rs256],
             token_endpoint_auth_method: ClientAuthMethod::Basic,
             authorization_response_iss_parameter_supported: iss_supported,
+            idp_hints_supported: Vec::new(),
         }
     }
 

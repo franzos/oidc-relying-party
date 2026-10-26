@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0] - 2026-10-26
+
+### Added
+- `Discovery::idp_hints_supported` and `Discovery::supports_idp_hint`, read from the non-standard `idp_hints_supported` discovery key
+
+### Changed
+- `Discovery` has a new public field, so struct literals need `idp_hints_supported`
+
 ## [0.2.0] - 2026-10-23
 
 ### Added

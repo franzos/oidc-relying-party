@@ -4,7 +4,7 @@
 
 ## What it does
 
-- Discovery: fetches provider metadata and validates every URL (http(s) only, a host, no userinfo, no https-to-http downgrade from the issuer). Exposes `end_session_endpoint`, `revocation_endpoint`, `introspection_endpoint` and `userinfo_endpoint`, and picks the token-endpoint client authentication from what the provider advertises. `DiscoveryHandle` re-fetches on a TTL (24 h by default, 60 s floor), swaps the document atomically, keeps the last good one when a fetch fails or the advertised `issuer` differs, re-derives the signing-algorithm set and re-points the JWKS cache when `jwks_uri` moves.
+- Discovery: fetches provider metadata and validates every URL (http(s) only, a host, no userinfo, no https-to-http downgrade from the issuer). Exposes `end_session_endpoint`, `revocation_endpoint`, `introspection_endpoint` and `userinfo_endpoint`, and picks the token-endpoint client authentication from what the provider advertises. Reads the non-standard `idp_hints_supported` list (`[{"id", "name"}]`, as Forseti advertises it) into `Discovery::idp_hints_supported`, dropping malformed entries, and `Discovery::supports_idp_hint` checks an `idp_hint` against it. `DiscoveryHandle` re-fetches on a TTL (24 h by default, 60 s floor), swaps the document atomically, keeps the last good one when a fetch fails or the advertised `issuer` differs, re-derives the signing-algorithm set and re-points the JWKS cache when `jwks_uri` moves.
 - JWKS cache: TTL with a floor, body cap, fetch timeout, one refetch on an unknown `kid` per cooldown, negative cache for unknown `kid`s, strict key selection (see below).
 - ID-token verification per OIDC Core 3.1.3.7 on top of `openidconnect`: `azp`, `at_hash`, optional `iat` and `auth_time` age limits, `email` only when verified, any other claim from the verified payload.
 - Bearer-token (JWT access token) verification with the same cache and key rules.
@@ -25,10 +25,10 @@ The only HTTP calls it makes are discovery, JWKS, token exchange, refresh and re
 
 ```toml
 [dependencies]
-oidc-relying-party = "0.2"
+oidc-relying-party = "0.3"
 
 [dev-dependencies]
-oidc-relying-party = { version = "0.2", features = ["test-support"] }
+oidc-relying-party = { version = "0.3", features = ["test-support"] }
 ```
 
 ### Discovery and the key cache

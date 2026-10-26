@@ -81,6 +81,65 @@ pub struct Discovery {
     pub token_endpoint_auth_method: ClientAuthMethod,
     /// RFC 9207 `authorization_response_iss_parameter_supported`; `false` when absent.
     pub authorization_response_iss_parameter_supported: bool,
+    /// Upstream providers the IdP accepts as an `idp_hint`; empty when absent or malformed.
+    pub idp_hints_supported: Vec<IdpHint>,
+}
+
+impl Discovery {
+    /// Whether `id` is one of the advertised [`Self::idp_hints_supported`].
+    #[must_use]
+    pub fn supports_idp_hint(&self, id: &str) -> bool {
+        self.idp_hints_supported.iter().any(|h| h.id == id)
+    }
+}
+
+/// An upstream provider advertised in `idp_hints_supported`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdpHint {
+    /// Value to send as the `idp_hint` authorization parameter.
+    pub id: String,
+    /// Display name; the id when the IdP gives none.
+    pub name: String,
+}
+
+const MAX_IDP_HINTS: usize = 32;
+const MAX_IDP_HINT_LEN: usize = 64;
+
+fn valid_idp_hint_id(id: &str) -> bool {
+    (1..=MAX_IDP_HINT_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Keeps well-formed `{id, name}` entries, deduped by id; anything else is dropped.
+fn parse_idp_hints(raw: Option<serde_json::Value>) -> Vec<IdpHint> {
+    let Some(serde_json::Value::Array(entries)) = raw else {
+        return Vec::new();
+    };
+    let mut hints: Vec<IdpHint> = Vec::new();
+    for entry in entries {
+        let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !valid_idp_hint_id(id) || hints.iter().any(|h| h.id == id) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(id);
+        hints.push(IdpHint {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        });
+        if hints.len() == MAX_IDP_HINTS {
+            break;
+        }
+    }
+    hints
 }
 
 #[derive(Deserialize)]
@@ -96,6 +155,7 @@ struct ProviderMetadata {
     id_token_signing_alg_values_supported: Option<Vec<String>>,
     token_endpoint_auth_methods_supported: Option<Vec<String>>,
     authorization_response_iss_parameter_supported: Option<bool>,
+    idp_hints_supported: Option<serde_json::Value>,
 }
 
 /// Fetches `{issuer}/.well-known/openid-configuration` once and validates it.
@@ -186,6 +246,7 @@ pub async fn discover(
         authorization_response_iss_parameter_supported: meta
             .authorization_response_iss_parameter_supported
             .unwrap_or(false),
+        idp_hints_supported: parse_idp_hints(meta.idp_hints_supported),
         id_token_signing_alg_values_supported,
         signing_algorithms,
         issuer: meta.issuer,
@@ -621,6 +682,123 @@ mod tests {
         .await
         .unwrap();
         assert!(d.authorization_response_iss_parameter_supported);
+    }
+
+    fn hint(id: &str, name: &str) -> IdpHint {
+        IdpHint {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_reads_idp_hints_supported() {
+        let d = discover_with(
+            json!({ "idp_hints_supported": [
+                { "id": "github", "name": "GitHub" },
+                { "id": "playground", "name": "Playground" },
+            ] }),
+            &DiscoveryConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            d.idp_hints_supported,
+            vec![hint("github", "GitHub"), hint("playground", "Playground")]
+        );
+        assert!(d.supports_idp_hint("github"));
+        assert!(!d.supports_idp_hint("google"));
+    }
+
+    #[tokio::test]
+    async fn discover_reads_idp_hints_from_a_forseti_document() {
+        let mut doc: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/forseti-discovery.json")).unwrap();
+        let doc = doc.as_object_mut().unwrap();
+        // The fake IdP serves its own issuer and endpoints.
+        for key in [
+            "issuer",
+            "authorization_endpoint",
+            "token_endpoint",
+            "jwks_uri",
+        ] {
+            doc.remove(key);
+        }
+        let d = discover_with(Value::Object(doc.clone()), &DiscoveryConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            d.idp_hints_supported,
+            vec![hint("playground", "Playground")]
+        );
+        assert!(d.supports_idp_hint("playground"));
+    }
+
+    #[tokio::test]
+    async fn discover_absent_idp_hints_is_empty() {
+        let d = discover_with(json!({}), &DiscoveryConfig::default())
+            .await
+            .unwrap();
+        assert!(d.idp_hints_supported.is_empty());
+        assert!(!d.supports_idp_hint("github"));
+    }
+
+    #[tokio::test]
+    async fn discover_drops_malformed_idp_hints() {
+        let long = "a".repeat(65);
+        let d = discover_with(
+            json!({ "idp_hints_supported": [
+                { "id": "github", "name": "GitHub" },
+                { "id": "github", "name": "Duplicate" },
+                { "id": "bad id", "name": "Space" },
+                { "id": long, "name": "Too long" },
+                { "id": "", "name": "Empty" },
+                { "id": 7, "name": "Number" },
+                { "name": "No id" },
+                "google",
+                { "id": "google" },
+                { "id": "apple", "name": "  " },
+                { "id": "a.b_c-1", "name": " Custom " },
+            ] }),
+            &DiscoveryConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            d.idp_hints_supported,
+            vec![
+                hint("github", "GitHub"),
+                hint("google", "google"),
+                hint("apple", "apple"),
+                hint("a.b_c-1", "Custom"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_tolerates_non_array_idp_hints() {
+        for value in [
+            json!("github"),
+            json!({ "id": "github" }),
+            json!(42),
+            json!(null),
+        ] {
+            let d = discover_with(
+                json!({ "idp_hints_supported": value }),
+                &DiscoveryConfig::default(),
+            )
+            .await
+            .unwrap();
+            assert!(d.idp_hints_supported.is_empty());
+        }
+    }
+
+    #[test]
+    fn idp_hints_are_capped() {
+        let entries: Vec<Value> = (0..40).map(|i| json!({ "id": format!("p{i}") })).collect();
+        let hints = parse_idp_hints(Some(Value::Array(entries)));
+        assert_eq!(hints.len(), MAX_IDP_HINTS);
+        assert_eq!(hints[31].id, "p31");
     }
 
     #[tokio::test]
