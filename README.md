@@ -4,8 +4,8 @@
 
 ## What it does
 
-- Discovery: fetches provider metadata and validates every URL (http(s) only, a host, no userinfo, no https-to-http downgrade from the issuer). Exposes `end_session_endpoint`, `revocation_endpoint`, `introspection_endpoint` and `userinfo_endpoint`, and picks the token-endpoint client authentication from what the provider advertises. Reads the non-standard `idp_hints_supported` list (`[{"id", "name"}]`, as Forseti advertises it) into `Discovery::idp_hints_supported`, dropping malformed entries, and `Discovery::supports_idp_hint` checks an `idp_hint` against it. `DiscoveryHandle` re-fetches on a TTL (24 h by default, 60 s floor), swaps the document atomically, keeps the last good one when a fetch fails or the advertised `issuer` differs, re-derives the signing-algorithm set and re-points the JWKS cache when `jwks_uri` moves.
-- JWKS cache: TTL with a floor, body cap, fetch timeout, one refetch on an unknown `kid` per cooldown, negative cache for unknown `kid`s, strict key selection (see below).
+- Discovery: fetches provider metadata and validates every URL (https, or http only on a loopback host - `localhost`, 127.0.0.0/8 or `::1` - for a local test IdP; a host, no userinfo, no https-to-http downgrade from the issuer). Exposes `end_session_endpoint`, `revocation_endpoint`, `introspection_endpoint` and `userinfo_endpoint`, and picks the token-endpoint client authentication from what the provider advertises. Reads the non-standard `idp_hints_supported` list (`[{"id", "name"}]`, as Forseti advertises it) into `Discovery::idp_hints_supported`, dropping malformed entries, and `Discovery::supports_idp_hint` checks an `idp_hint` against it. `DiscoveryHandle` re-fetches on a TTL (24 h by default, 60 s floor), swaps the document atomically, keeps the last good one when a fetch fails or the advertised `issuer` differs, re-derives the signing-algorithm set and re-points the JWKS cache when `jwks_uri` moves.
+- JWKS cache: TTL with a floor, body cap, fetch timeout, one refetch on an unknown `kid` per cooldown, negative cache for unknown `kid`s, an optional limit on how long a set is trusted while refreshes fail, strict key selection (see below).
 - ID-token verification per OIDC Core 3.1.3.7 on top of `openidconnect`: `azp`, `at_hash`, optional `iat` and `auth_time` age limits, `email` only when verified, any other claim from the verified payload.
 - Bearer-token (JWT access token) verification with the same cache and key rules.
 - Authorization request with PKCE S256, `nonce` and `state`.
@@ -25,10 +25,10 @@ The only HTTP calls it makes are discovery, JWKS, token exchange, refresh and re
 
 ```toml
 [dependencies]
-oidc-relying-party = "0.3"
+oidc-relying-party = "0.4"
 
 [dev-dependencies]
-oidc-relying-party = { version = "0.3", features = ["test-support"] }
+oidc-relying-party = { version = "0.4", features = ["test-support"] }
 ```
 
 ### Discovery and the key cache
@@ -52,6 +52,38 @@ let jwks = handle.jwks();
 ```
 
 `connect` makes one discovery attempt and returns its error; retrying at startup is up to you. `run_refresh` never returns: it re-fetches after `ttl` (24 h by default) and, after a failed fetch, again after `min_ttl` (60 s). The one-shot `discover` and `JwksCache::new` stay available when you don't want a background refresh.
+
+### Algorithms, key sizes and stale keys
+
+```rust,no_run
+use std::time::Duration;
+
+use oidc_relying_party::algorithms::SigningAlgorithm;
+use oidc_relying_party::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoveryHandleConfig};
+use oidc_relying_party::jwks::JwksCacheConfig;
+
+# async fn run() -> oidc_relying_party::Result<()> {
+let mut discovery = DiscoveryConfig::default();
+discovery.signing_algorithms = Some(vec![
+    SigningAlgorithm::Rs256,
+    SigningAlgorithm::Ps256,
+    SigningAlgorithm::Es384,
+]);
+let mut jwks = JwksCacheConfig::default();
+jwks.min_rsa_bits = 3072;
+jwks.max_stale = Some(Duration::from_secs(24 * 60 * 60));
+
+let config = DiscoveryHandleConfig { discovery, jwks, ..DiscoveryHandleConfig::default() };
+let handle = DiscoveryHandle::connect(reqwest::Client::new(), "https://idp.example", config).await?;
+# let _ = handle;
+# Ok(()) }
+```
+
+`signing_algorithms` only narrows: discovery keeps the supported algorithms the IdP advertises that are also in your list, never one the IdP doesn't advertise. When nothing is left, discovery fails with `Error::Discovery`. `DiscoveryHandle` applies the list again on every refresh. `None`, the default, accepts every supported algorithm the IdP advertises.
+
+`min_rsa_bits` (2048 by default, per RFC 7518 §3.3) is the smallest RSA modulus a key may have; smaller keys never get selected. `max_stale` bounds how long the last key set is used while refreshes fail: once it's older than `ttl + max_stale`, verification fails with `Error::Key` until a fetch succeeds. `None`, the default, keeps using it.
+
+`DiscoveryConfig` and `JwksCacheConfig` are `#[non_exhaustive]`, so start from `default()` and set fields.
 
 ### Login
 
@@ -194,7 +226,7 @@ assert_eq!(AuthorizationErrorCode::parse("<script>"), AuthorizationErrorCode::Ot
 
 ### Tests
 
-The `test-support` feature enables `oidc_relying_party::test_support`: `FakeIdp` (discovery and JWKS on a local port), RSA, EC and Ed25519 fixture keys, and the `sign_id_token` and `sign_logout_token` builders. Tests that use them run without network access.
+The `test-support` feature enables `oidc_relying_party::test_support`: `FakeIdp` (discovery and JWKS on a local port), RSA (2048 and 3072 bit), EC (P-256 and P-384) and Ed25519 fixture keys, and the `sign_id_token` and `sign_logout_token` builders. Tests that use them run without network access.
 
 ## Security behaviour
 
@@ -202,12 +234,13 @@ Here's what gets checked, and refused.
 
 Key selection, for every token kind:
 
-- Only RS256, PS256, ES256 and EdDSA, intersected with `id_token_signing_alg_values_supported`; RS256 alone when discovery lists none. HMAC and `none` are refused before any key is looked up.
+- Only RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384 and EdDSA, intersected with `id_token_signing_alg_values_supported` and, when set, `DiscoveryConfig::signing_algorithms`; RS256 alone when discovery lists none. HMAC and `none` are refused before any key is looked up. ES512 isn't supported: neither `jsonwebtoken` nor `openidconnect` verifies P-521.
 - The verifier is built with exactly one algorithm, the token header's, after the allow-list check.
-- A key with `use` other than `sig` never fits. A key with its own `alg` fits only that algorithm. The key type and curve must match the algorithm.
+- A key with `use` other than `sig` never fits. A key with its own `alg` fits only that algorithm. The key type and curve must match the algorithm (P-256 for ES256, P-384 for ES384). An RSA key with a modulus below `min_rsa_bits` never fits.
 - An Ed25519 key whose `x` is not 43 base64url characters is refused (`jsonwebtoken` panics on it).
 - With a `kid` in the header, the key with that `kid` must fit; there's no fallback to other keys. Without a `kid`, exactly one key in the set may fit.
 - An unknown `kid` triggers at most one refetch per cooldown; a `kid` still unknown after that is cached as negative for `negative_kid_ttl`.
+- With `max_stale` set, a key set older than `ttl + max_stale` is not used, so verification fails closed while the IdP's JWKS stays unreachable.
 
 ID tokens, on top of `openidconnect`'s checks:
 
@@ -233,6 +266,28 @@ Logout tokens, on top of the signature:
 - At least one of `sub` and `sid`, with empty strings counting as absent; `jti` required.
 
 Errors never carry token contents or a provider's response body.
+
+## Post-quantum TLS
+
+The crate's `reqwest` features select rustls with the `ring` provider, which has no X25519MLKEM768. `reqwest` uses the process-default rustls provider when one is installed, so you get hybrid post-quantum key exchange by depending on rustls with `aws-lc-rs` and installing it before you build the client:
+
+```toml
+[dependencies]
+rustls = { version = "0.23.46", features = ["aws_lc_rs", "prefer-post-quantum"] }
+```
+
+```rust,ignore
+rustls::crypto::aws_lc_rs::default_provider()
+    .install_default()
+    .expect("no other rustls provider installed");
+
+let http = reqwest::Client::builder()
+    .https_only(true)
+    .redirect(reqwest::redirect::Policy::none())
+    .build()?;
+```
+
+Install the provider once at startup, before the first `reqwest::Client` is built. `https_only(true)` keeps the client off plain http, and `redirect::Policy::none()` stops a discovery, JWKS or token response from sending it somewhere else.
 
 ## MSRV
 

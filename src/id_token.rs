@@ -18,7 +18,7 @@ use crate::unverified::JWT_BASE64;
 use crate::{Error, Result};
 
 /// Which client the ID token must be for, and which other audiences it may also name.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct IdTokenPolicy {
     /// This client's `client_id`; always an accepted audience.
     pub client_id: String,
@@ -44,6 +44,21 @@ impl IdTokenPolicy {
             max_iat_age: None,
             max_age: None,
         }
+    }
+}
+
+impl std::fmt::Debug for IdTokenPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdTokenPolicy")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("trusted_audiences", &self.trusted_audiences)
+            .field("max_iat_age", &self.max_iat_age)
+            .field("max_age", &self.max_age)
+            .finish()
     }
 }
 
@@ -285,7 +300,8 @@ pub(crate) mod tests {
     use crate::discovery::{discover, DiscoveryConfig};
     use crate::jwks::JwksCacheConfig;
     use crate::test_support::{
-        ec_key, id_token_claims, jwks, rsa_key, sign_hs256, sign_id_token, unix_now, FakeIdp,
+        ec_key, ec_p384_key, id_token_claims, jwks, rsa_3072_key, rsa_key, sign_hs256,
+        sign_id_token, unix_now, FakeIdp,
     };
     use serde_json::json;
 
@@ -412,6 +428,77 @@ pub(crate) mod tests {
         verify_id_token(&cache, &discovery, &jwt, Some("n"), None, &p)
             .await
             .expect("at_hash is checked only against a given access token");
+    }
+
+    #[tokio::test]
+    async fn es384_and_sha512_id_tokens_verify_with_their_at_hash() {
+        // base64url of the left half of SHA-256, SHA-384 and SHA-512 over "at".
+        const SHA256: &str = "sda5G2fCr6XjIpiNlGJjjQ";
+        const SHA384: &str = "4hulEO2T04y86FsZK2pA8fxDcRCCi6uc";
+        const SHA512: &str = "dTR5nNqNrsxqjWP_lCTH2ESWpeTv9f1yZraJ_wsSjjE";
+        for (key, at_hash) in [
+            (ec_p384_key(), SHA384),
+            (
+                rsa_3072_key().with_algorithm(SigningAlgorithm::Rs384),
+                SHA384,
+            ),
+            (
+                rsa_3072_key().with_algorithm(SigningAlgorithm::Ps512),
+                SHA512,
+            ),
+        ] {
+            let idp = FakeIdp::start(
+                &[key.algorithm()],
+                &jwks(std::slice::from_ref(&key)),
+                json!({}),
+            )
+            .await;
+            let (discovery, cache) = provider(&idp).await;
+            let signed = |at_hash: &str| {
+                let mut claims = id_claims(&idp, json!(CLIENT_ID), None);
+                claims["at_hash"] = json!(at_hash);
+                sign_id_token(&key, Some(key.kid()), &claims)
+            };
+            let p = policy(&[]);
+            verify_id_token(
+                &cache,
+                &discovery,
+                &signed(at_hash),
+                Some("n"),
+                Some("at"),
+                &p,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{:?}: {e}", key.algorithm()));
+            let err = verify_id_token(
+                &cache,
+                &discovery,
+                &signed(SHA256),
+                Some("n"),
+                Some("at"),
+                &p,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Claims(_)),
+                "{:?}: {err}",
+                key.algorithm()
+            );
+        }
+    }
+
+    #[test]
+    fn debug_redacts_the_client_secret() {
+        let policy = IdTokenPolicy {
+            client_secret: Some("s3cr3t-value".into()),
+            ..IdTokenPolicy::new(CLIENT_ID)
+        };
+        let printed = format!("{policy:?}");
+        assert!(!printed.contains("s3cr3t-value"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+        assert!(printed.contains(CLIENT_ID), "{printed}");
+        assert!(format!("{:?}", IdTokenPolicy::new(CLIENT_ID)).contains("client_secret: None"));
     }
 
     // HS256 JWT: iss=https://id.example.com, aud=client1, no typ.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Host, Url};
 
 use crate::algorithms::{allowed_signing_algorithms, SigningAlgorithm};
 use crate::jwks::{JwksCache, JwksCacheConfig};
@@ -49,9 +49,12 @@ impl ClientAuthMethod {
 
 /// Options for [`discover`].
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct DiscoveryConfig {
     /// Forces the token-endpoint auth method instead of negotiating it from discovery.
     pub token_endpoint_auth_method: Option<ClientAuthMethod>,
+    /// Narrows the accepted signing algorithms to these; `None` accepts every supported one.
+    pub signing_algorithms: Option<Vec<SigningAlgorithm>>,
 }
 
 /// Validated provider metadata.
@@ -160,8 +163,11 @@ struct ProviderMetadata {
 
 /// Fetches `{issuer}/.well-known/openid-configuration` once and validates it.
 ///
-/// The advertised `issuer` must equal `issuer` exactly. Required endpoints that
-/// fail URL validation are an error; optional ones are dropped with a warning.
+/// The advertised `issuer` must equal `issuer` exactly. An `http` issuer is
+/// accepted only on a loopback host. Required endpoints that fail URL validation
+/// are an error; optional ones are dropped with a warning. The signing algorithms
+/// are the supported ones the IdP advertises, narrowed by
+/// [`DiscoveryConfig::signing_algorithms`].
 ///
 /// # Errors
 ///
@@ -173,8 +179,9 @@ pub async fn discover(
     issuer: &str,
     config: &DiscoveryConfig,
 ) -> Result<Discovery> {
-    let issuer_url = validate_url(issuer, true)
-        .ok_or_else(|| Error::InvalidUrl("issuer must be an http(s) URL with a host".into()))?;
+    let issuer_url = validate_url(issuer, true).ok_or_else(|| {
+        Error::InvalidUrl("issuer must be an https URL, or http on a loopback host".into())
+    })?;
     let allow_http = issuer_url.scheme() == "http";
 
     let url = format!(
@@ -218,11 +225,20 @@ pub async fn discover(
     let id_token_signing_alg_values_supported = meta
         .id_token_signing_alg_values_supported
         .unwrap_or_default();
-    let signing_algorithms = allowed_signing_algorithms(&id_token_signing_alg_values_supported);
+    let mut signing_algorithms = allowed_signing_algorithms(&id_token_signing_alg_values_supported);
     if signing_algorithms.is_empty() {
         return Err(Error::Discovery(
             "no acceptable id_token signing algorithm advertised".into(),
         ));
+    }
+    if let Some(allowed) = &config.signing_algorithms {
+        signing_algorithms.retain(|a| allowed.contains(a));
+        if signing_algorithms.is_empty() {
+            return Err(Error::Discovery(
+                "no advertised id_token signing algorithm is in the configured signing_algorithms"
+                    .into(),
+            ));
+        }
     }
 
     Ok(Discovery {
@@ -434,10 +450,12 @@ impl DiscoveryHandle {
     }
 }
 
-/// An absolute https URL, or http when `allow_http`, with a host and no userinfo.
+/// An absolute https URL, or http on a loopback host when `allow_http`, with a
+/// host and no userinfo.
 fn validate_url(raw: &str, allow_http: bool) -> Option<Url> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
+    let scheme_ok = parsed.scheme() == "https"
+        || (allow_http && parsed.scheme() == "http" && is_loopback(&parsed));
     if !scheme_ok || parsed.host_str().is_none_or(str::is_empty) {
         return None;
     }
@@ -445,6 +463,15 @@ fn validate_url(raw: &str, allow_http: bool) -> Option<Url> {
         return None;
     }
     Some(parsed)
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// Override wins; otherwise basic is preferred, then post. `openidconnect` can only
@@ -494,8 +521,54 @@ mod tests {
 
     #[test]
     fn validate_discovery_url_http_only_when_allowed() {
-        assert!(validate_url("http://host.containers.internal:4444/x", false).is_none());
-        assert!(validate_url("http://host.containers.internal:4444/x", true).is_some());
+        assert!(validate_url("http://127.0.0.1:4444/x", false).is_none());
+        assert!(validate_url("http://127.0.0.1:4444/x", true).is_some());
+    }
+
+    #[test]
+    fn validate_discovery_url_http_only_on_loopback() {
+        for url in [
+            "http://localhost:4444/x",
+            "http://LOCALHOST/x",
+            "http://127.0.0.1/x",
+            "http://127.10.0.2:80/x",
+            "http://[::1]:4444/x",
+        ] {
+            assert!(validate_url(url, true).is_some(), "{url}");
+        }
+        for url in [
+            "http://host.containers.internal:4444/x",
+            "http://idp.example.com/x",
+            "http://localhost.example.com/x",
+            "http://10.0.0.1/x",
+            "http://[::ffff:127.0.0.1]/x",
+        ] {
+            assert!(validate_url(url, true).is_none(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_rejects_an_http_issuer_off_loopback() {
+        let err = discover(
+            &reqwest::Client::new(),
+            "http://idp.example.com",
+            &DiscoveryConfig::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidUrl(_)), "{err}");
+        assert!(err.to_string().contains("loopback"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn discover_drops_http_endpoints_off_loopback() {
+        let err = discover_with(
+            json!({ "jwks_uri": "http://idp.example.com/jwks" }),
+            &DiscoveryConfig::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidUrl(_)), "{err}");
     }
 
     #[test]
@@ -834,9 +907,54 @@ mod tests {
 
         let config = DiscoveryConfig {
             token_endpoint_auth_method: Some(ClientAuthMethod::Basic),
+            ..DiscoveryConfig::default()
         };
         let d = discover_with(post_only, &config).await.unwrap();
         assert_eq!(d.token_endpoint_auth_method, ClientAuthMethod::Basic);
+    }
+
+    fn allowlist(algs: &[SigningAlgorithm]) -> DiscoveryConfig {
+        DiscoveryConfig {
+            signing_algorithms: Some(algs.to_vec()),
+            ..DiscoveryConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_allowlist_narrows_and_never_widens() {
+        let advertised = json!({ "id_token_signing_alg_values_supported": ["RS256", "ES256", "ES384", "EdDSA"] });
+        let config = allowlist(&[
+            SigningAlgorithm::Rs256,
+            SigningAlgorithm::Ps256,
+            SigningAlgorithm::Es384,
+        ]);
+        let d = discover_with(advertised, &config).await.unwrap();
+        assert_eq!(
+            d.signing_algorithms,
+            vec![SigningAlgorithm::Rs256, SigningAlgorithm::Es384]
+        );
+
+        let d = discover_with(
+            json!({ "id_token_signing_alg_values_supported": null }),
+            &allowlist(&[SigningAlgorithm::Rs256, SigningAlgorithm::Es384]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(d.signing_algorithms, vec![SigningAlgorithm::Rs256]);
+    }
+
+    #[tokio::test]
+    async fn discover_fails_when_the_allowlist_leaves_nothing() {
+        for config in [allowlist(&[SigningAlgorithm::Es384]), allowlist(&[])] {
+            let err = discover_with(
+                json!({ "id_token_signing_alg_values_supported": ["RS256", "ES256"] }),
+                &config,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Discovery(_)), "{err}");
+            assert!(err.to_string().contains("signing_algorithms"), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -1191,6 +1309,36 @@ mod tests {
             handle.current().signing_algorithms,
             vec![SigningAlgorithm::Rs256, SigningAlgorithm::Es256]
         );
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_keeps_the_configured_allowlist() {
+        let mut idp = FakeIdp::start(
+            &[SigningAlgorithm::Rs256],
+            &jwks(&[rsa_key(), ec_key()]),
+            json!({}),
+        )
+        .await;
+        let handle = connect(
+            &idp,
+            DiscoveryHandleConfig {
+                discovery: allowlist(&[SigningAlgorithm::Rs256]),
+                ..DiscoveryHandleConfig::default()
+            },
+        )
+        .await;
+
+        idp.set_discovery(json!({ "id_token_signing_alg_values_supported": ["RS256", "ES256"] }))
+            .await;
+        handle.refresh().await.unwrap();
+
+        assert_eq!(
+            handle.current().signing_algorithms,
+            vec![SigningAlgorithm::Rs256]
+        );
+        verify_with(&handle, &rsa_key()).await.unwrap();
+        let err = verify_with(&handle, &ec_key()).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidToken(_)), "{err}");
     }
 
     #[tokio::test]

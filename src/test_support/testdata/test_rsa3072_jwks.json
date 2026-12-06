@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "use": "sig",
+      "alg": "RS256",
+      "kid": "test-rsa3072-1",
+      "n": "qv1L8_Ueg-H6ByPXil6NV8CguESmftmdliWeMAD-NHOYWrolX486XT5hyCBv1OWieclypoprdP6ymROjO9odQr_4s8qe6qNt00aOKUUmjJHOQAbeC7Go007IZQtQnqvIlQN-vsl14xznvHMOk7sSWPyseuScWrqn-DkzKSnVXFOZz8R5rdCF5hz5RdmlDEG8EIS0WUiZXqfP4prLUCYI3HqjzNFo_hTR7SfBYj9L0sEKGToQfKImF2pXU_8-MhxAhkj_YnfzTUVU0XM48qXY0ij0CDmoK2Pw5F49mdl15D5U2q9MkCxGNuIa8h44_4Y8kVfHLE79-79Ji_QhkS96i5XW7noWt2Yt7ARtDfydIpVSfRsuXL6-hdaFJ27nsphICdo4o9BaA-wenj9bmrnKpmg0huEuZ9ifyP12uRXO4JiUQaWr8DjuTOnFeTBsmOEYZUMOV8NzHMITV2n22DXeKwO4vKMrYwE7dXJsicZcUuUGYYZOEwaFDDV-2hvyEP33",
+      "e": "AQAB"
+    }
+  ]
+}

@@ -24,8 +24,12 @@ pub use crate::logout_token::BACKCHANNEL_LOGOUT_EVENT;
 
 const RSA_DER: &[u8] = include_bytes!("testdata/test_rsa_priv.der");
 const RSA_JWKS: &str = include_str!("testdata/test_jwks.json");
+const RSA3072_DER: &[u8] = include_bytes!("testdata/test_rsa3072_priv.der");
+const RSA3072_JWKS: &str = include_str!("testdata/test_rsa3072_jwks.json");
 const EC_DER: &[u8] = include_bytes!("testdata/test_ec_priv.der");
 const EC_JWKS: &str = include_str!("testdata/test_ec_jwks.json");
+const EC384_DER: &[u8] = include_bytes!("testdata/test_ec384_priv.der");
+const EC384_JWKS: &str = include_str!("testdata/test_ec384_jwks.json");
 const ED25519_DER: &[u8] = include_bytes!("testdata/test_ed25519_priv.der");
 const ED25519_JWKS: &str = include_str!("testdata/test_ed25519_jwks.json");
 
@@ -72,12 +76,23 @@ impl FixtureKey {
         self
     }
 
+    /// The same key signing with `algorithm`, its JWK pinned to it.
+    #[must_use]
+    pub fn with_algorithm(mut self, algorithm: SigningAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self.jwk["alg"] = json!(algorithm.name());
+        self
+    }
+
     fn encoding_key(&self) -> EncodingKey {
         match self.algorithm {
-            SigningAlgorithm::Rs256 | SigningAlgorithm::Ps256 => {
-                EncodingKey::from_rsa_der(self.der)
-            }
-            SigningAlgorithm::Es256 => EncodingKey::from_ec_der(self.der),
+            SigningAlgorithm::Rs256
+            | SigningAlgorithm::Rs384
+            | SigningAlgorithm::Rs512
+            | SigningAlgorithm::Ps256
+            | SigningAlgorithm::Ps384
+            | SigningAlgorithm::Ps512 => EncodingKey::from_rsa_der(self.der),
+            SigningAlgorithm::Es256 | SigningAlgorithm::Es384 => EncodingKey::from_ec_der(self.der),
             SigningAlgorithm::EdDsa => EncodingKey::from_ed_der(self.der),
         }
     }
@@ -92,16 +107,25 @@ pub fn rsa_key() -> FixtureKey {
 /// The RSA key of [`rsa_key`] signing PS256, its JWK pinned to `PS256`.
 #[must_use]
 pub fn rsa_pss_key() -> FixtureKey {
-    let mut key = rsa_key();
-    key.algorithm = SigningAlgorithm::Ps256;
-    key.jwk["alg"] = json!("PS256");
-    key
+    rsa_key().with_algorithm(SigningAlgorithm::Ps256)
+}
+
+/// The 3072-bit RSA key, RS256, `kid` `test-rsa3072-1`.
+#[must_use]
+pub fn rsa_3072_key() -> FixtureKey {
+    FixtureKey::load(SigningAlgorithm::Rs256, RSA3072_DER, RSA3072_JWKS)
 }
 
 /// The P-256 key, ES256, `kid` `test-ec-1`.
 #[must_use]
 pub fn ec_key() -> FixtureKey {
     FixtureKey::load(SigningAlgorithm::Es256, EC_DER, EC_JWKS)
+}
+
+/// The P-384 key, ES384, `kid` `test-ec384-1`.
+#[must_use]
+pub fn ec_p384_key() -> FixtureKey {
+    FixtureKey::load(SigningAlgorithm::Es384, EC384_DER, EC384_JWKS)
 }
 
 /// The Ed25519 key, `EdDSA`, `kid` `test-ed25519-1`.
@@ -315,7 +339,24 @@ mod tests {
 
     #[test]
     fn every_fixture_key_signs_for_its_published_jwk() {
-        for key in [rsa_key(), rsa_pss_key(), ec_key(), ed25519_key()] {
+        let rsa_variants = [
+            SigningAlgorithm::Rs384,
+            SigningAlgorithm::Rs512,
+            SigningAlgorithm::Ps384,
+            SigningAlgorithm::Ps512,
+        ]
+        .map(|alg| rsa_3072_key().with_algorithm(alg));
+        for key in [
+            rsa_key(),
+            rsa_pss_key(),
+            rsa_3072_key(),
+            ec_key(),
+            ec_p384_key(),
+            ed25519_key(),
+        ]
+        .into_iter()
+        .chain(rsa_variants)
+        {
             let token = sign_id_token(&key, Some(key.kid()), &json!({ "sub": "alice" }));
             let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_value(key.jwk().clone()).unwrap();
             let decoding = jsonwebtoken::DecodingKey::from_jwk(&jwk).unwrap();

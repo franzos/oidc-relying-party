@@ -2,14 +2,16 @@
 //!
 //! One key set per provider, refreshed after its TTL and on an unknown `kid`. A
 //! failed refresh keeps the previous set, so known keys keep verifying while the
-//! IdP recovers. One refresh runs at a time and at most one fetch attempt runs
-//! per cooldown; a `kid` still unknown after a fresh fetch is cached as negative,
-//! so forged kids don't cause a fetch per request.
+//! IdP recovers, up to `max_stale` past the TTL when that is set. One refresh
+//! runs at a time and at most one fetch attempt runs per cooldown; a `kid` still
+//! unknown after a fresh fetch is cached as negative, so forged kids don't cause
+//! a fetch per request.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, PublicKeyUse};
 use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
@@ -19,6 +21,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::algorithms::{SigningAlgorithm, ASYMMETRIC_ALGORITHMS};
+use crate::unverified::JWT_BASE64;
 use crate::{Error, Result};
 
 /// An Ed25519 public key is 32 bytes, 43 unpadded base64url characters.
@@ -30,6 +33,7 @@ const NEGATIVE_KID_CAPACITY: usize = 64;
 
 /// Tuning for [`JwksCache`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct JwksCacheConfig {
     /// How long a fetched key set is used before it is refreshed.
     pub ttl: Duration,
@@ -43,6 +47,10 @@ pub struct JwksCacheConfig {
     pub refetch_cooldown: Duration,
     /// How long a `kid` absent from a fresh fetch is refused without fetching again.
     pub negative_kid_ttl: Duration,
+    /// Smallest RSA modulus a key may have, in bits (RFC 7518 §3.3 sets 2048).
+    pub min_rsa_bits: usize,
+    /// How long past `ttl` a key set stays in use while refreshes fail; `None` is unbounded.
+    pub max_stale: Option<Duration>,
 }
 
 impl Default for JwksCacheConfig {
@@ -54,6 +62,8 @@ impl Default for JwksCacheConfig {
             fetch_timeout: Duration::from_secs(5),
             refetch_cooldown: Duration::from_secs(15),
             negative_kid_ttl: Duration::from_secs(30),
+            min_rsa_bits: 2048,
+            max_stale: None,
         }
     }
 }
@@ -296,7 +306,8 @@ impl JwksCache {
         let header = decode_header(token)
             .map_err(|_| Error::InvalidToken("malformed JOSE header".into()))?;
         let algorithm = ASYMMETRIC_ALGORITHMS
-            .into_iter()
+            .iter()
+            .copied()
             .find(|a| a.to_jsonwebtoken() == header.alg)
             .filter(|a| allowed.contains(a))
             .ok_or_else(|| {
@@ -307,7 +318,15 @@ impl JwksCache {
         let snapshot = self
             .snapshot()
             .ok_or_else(|| Error::Key("no JWKS available".into()))?;
-        match select(&snapshot.keys, kid, algorithm) {
+        if self.past_max_stale(&snapshot) {
+            return Err(Error::Key("JWKS is past its max_stale limit".into()));
+        }
+        match select(
+            &snapshot.keys,
+            kid,
+            algorithm,
+            self.inner.config.min_rsa_bits,
+        ) {
             Some(key) => Ok(MatchedKey {
                 key: Arc::clone(key),
                 algorithm,
@@ -327,6 +346,13 @@ impl JwksCache {
 
     fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.inner.snapshot.read().clone()
+    }
+
+    fn past_max_stale(&self, snapshot: &Snapshot) -> bool {
+        let config = &self.inner.config;
+        config
+            .max_stale
+            .is_some_and(|max| snapshot.fetched_at.elapsed() > config.ttl.saturating_add(max))
     }
 
     /// One caller fetches; the others wait on `fetch_lock`, then re-check and find
@@ -491,8 +517,9 @@ fn select<'a>(
     keys: &'a [Arc<CachedKey>],
     kid: Option<&str>,
     alg: SigningAlgorithm,
+    min_rsa_bits: usize,
 ) -> Option<&'a Arc<CachedKey>> {
-    let mut fitting = keys.iter().filter(|k| key_fits(&k.jwk, alg));
+    let mut fitting = keys.iter().filter(|k| key_fits(&k.jwk, alg, min_rsa_bits));
     match kid {
         Some(kid) => fitting.find(|k| k.jwk.common.key_id.as_deref() == Some(kid)),
         None => {
@@ -502,9 +529,9 @@ fn select<'a>(
     }
 }
 
-/// A signing key of the algorithm's type and curve whose own `alg`, when stated,
-/// is `alg`. Symmetric keys never fit (RFC 8725 §3.1).
-fn key_fits(jwk: &Jwk, alg: SigningAlgorithm) -> bool {
+/// A signing key of the algorithm's type and curve, at least `min_rsa_bits` when
+/// RSA, whose own `alg`, when stated, is `alg`. Symmetric keys never fit (RFC 8725 §3.1).
+fn key_fits(jwk: &Jwk, alg: SigningAlgorithm, min_rsa_bits: usize) -> bool {
     if jwk
         .common
         .public_key_use
@@ -521,9 +548,14 @@ fn key_fits(jwk: &Jwk, alg: SigningAlgorithm) -> bool {
         return false;
     }
     match (&jwk.algorithm, alg) {
-        (AlgorithmParameters::RSA(_), SigningAlgorithm::Rs256 | SigningAlgorithm::Ps256) => true,
+        (AlgorithmParameters::RSA(p), alg) if alg.is_rsa() => {
+            rsa_modulus_bits(&p.n) >= min_rsa_bits
+        }
         (AlgorithmParameters::EllipticCurve(p), SigningAlgorithm::Es256) => {
             p.curve == EllipticCurve::P256
+        }
+        (AlgorithmParameters::EllipticCurve(p), SigningAlgorithm::Es384) => {
+            p.curve == EllipticCurve::P384
         }
         // jsonwebtoken slices the decoded key to 32 bytes unchecked; a short `x` panics.
         (AlgorithmParameters::OctetKeyPair(p), SigningAlgorithm::EdDsa) => {
@@ -534,6 +566,17 @@ fn key_fits(jwk: &Jwk, alg: SigningAlgorithm) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }
         _ => false,
+    }
+}
+
+/// Bit length of the base64url modulus `n`; 0 when it does not decode.
+fn rsa_modulus_bits(n: &str) -> usize {
+    let Ok(bytes) = JWT_BASE64.decode(n) else {
+        return 0;
+    };
+    match bytes.iter().position(|&b| b != 0) {
+        Some(start) => (bytes.len() - start) * 8 - bytes[start].leading_zeros() as usize,
+        None => 0,
     }
 }
 
@@ -564,7 +607,8 @@ fn decode_error(err: jsonwebtoken::errors::Error) -> Error {
 mod tests {
     use super::*;
     use crate::test_support::{
-        ec_key, ed25519_key, rsa_key, rsa_pss_key, sign_hs256, sign_id_token, unix_now,
+        ec_key, ec_p384_key, ed25519_key, rsa_3072_key, rsa_key, rsa_pss_key, sign_hs256,
+        sign_id_token, unix_now,
     };
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -617,8 +661,25 @@ mod tests {
     }
 
     fn selects(keys: &Value, kid: Option<&str>, alg: SigningAlgorithm) -> bool {
+        selects_with(keys, kid, alg, JwksCacheConfig::default().min_rsa_bits)
+    }
+
+    fn selects_with(
+        keys: &Value,
+        kid: Option<&str>,
+        alg: SigningAlgorithm,
+        min_rsa_bits: usize,
+    ) -> bool {
         let snapshot = snapshot(keys);
-        select(&snapshot.keys, kid, alg).is_some_and(|key| DecodingKey::from_jwk(&key.jwk).is_ok())
+        select(&snapshot.keys, kid, alg, min_rsa_bits)
+            .is_some_and(|key| DecodingKey::from_jwk(&key.jwk).is_ok())
+    }
+
+    /// An RSA JWK whose modulus is exactly `bits` long.
+    fn rsa_of_bits(bits: usize) -> Value {
+        let mut n = vec![0xffu8; bits.div_ceil(8)];
+        n[0] = 0xff >> (n.len() * 8 - bits);
+        json!({ "kty": "RSA", "kid": "k1", "n": JWT_BASE64.encode(n), "e": "AQAB" })
     }
 
     fn claims() -> Value {
@@ -630,7 +691,7 @@ mod tests {
             .verify(
                 token,
                 &TokenPolicy::new(ISSUER, CLIENT_ID),
-                &ASYMMETRIC_ALGORITHMS,
+                ASYMMETRIC_ALGORITHMS,
             )
             .await
     }
@@ -768,7 +829,7 @@ mod tests {
         let cache = primed(&json!([raw, ec_jwk()]));
         let token = sign_id_token(&rsa_key(), Some(RSA_KID), &claims());
         let matched = cache
-            .key_for_token(&token, &ASYMMETRIC_ALGORITHMS)
+            .key_for_token(&token, ASYMMETRIC_ALGORITHMS)
             .await
             .unwrap();
         assert_eq!(matched.jwk(), &raw);
@@ -776,7 +837,7 @@ mod tests {
 
         let unknown = sign_id_token(&rsa_key(), Some("missing"), &claims());
         let err = cache
-            .key_for_token(&unknown, &ASYMMETRIC_ALGORITHMS)
+            .key_for_token(&unknown, ASYMMETRIC_ALGORITHMS)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Key(_)), "{err}");
@@ -802,6 +863,36 @@ mod tests {
             "known kid survives a failed refetch"
         );
         assert!(cache.in_cooldown(), "the failed attempt arms the cooldown");
+    }
+
+    #[tokio::test]
+    async fn max_stale_fails_closed_once_refreshes_keep_failing() {
+        let cache = JwksCache::new(
+            reqwest::Client::new(),
+            Url::parse(UNREACHABLE).unwrap(),
+            JwksCacheConfig {
+                ttl: Duration::from_millis(200),
+                min_ttl: Duration::ZERO,
+                refetch_cooldown: Duration::ZERO,
+                max_stale: Some(Duration::from_secs(1)),
+                ..JwksCacheConfig::default()
+            },
+        );
+        let token = sign_id_token(&rsa_key(), Some(RSA_KID), &claims());
+        cache
+            .prime_raw(&json!({ "keys": [rsa_jwk(RSA_KID)] }).to_string())
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(cache.needs_fetch(Some(RSA_KID)), "past TTL");
+        verify(&cache, &token)
+            .await
+            .expect("past TTL but within max_stale");
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let err = verify(&cache, &token).await.unwrap_err();
+        assert!(matches!(err, Error::Key(_)), "{err}");
+        assert!(cache.snapshot().is_some(), "the set is kept for a recovery");
     }
 
     #[tokio::test]
@@ -982,9 +1073,73 @@ mod tests {
     }
 
     #[test]
+    fn es384_needs_a_p384_key() {
+        let p384 = json!([ec_p384_key().with_kid("k1").jwk()]);
+        assert!(selects(&p384, Some("k1"), SigningAlgorithm::Es384));
+        assert!(!selects(&p384, Some("k1"), SigningAlgorithm::Es256));
+
+        let mut p256 = ec_key().with_kid("k1").jwk().clone();
+        p256.as_object_mut().unwrap().remove("alg");
+        assert!(!selects(
+            &json!([p256]),
+            Some("k1"),
+            SigningAlgorithm::Es384
+        ));
+    }
+
+    #[test]
+    fn rsa_keys_below_min_rsa_bits_never_fit() {
+        assert_eq!(
+            rsa_modulus_bits(rsa_of_bits(2047)["n"].as_str().unwrap()),
+            2047
+        );
+        let leading_zero = JWT_BASE64.encode([&[0u8][..], &[0x80; 256]].concat());
+        assert_eq!(rsa_modulus_bits(&leading_zero), 2048);
+        assert_eq!(rsa_modulus_bits("not base64!"), 0);
+
+        let short = json!([rsa_of_bits(2047)]);
+        let enough = json!([rsa_of_bits(2048)]);
+        for &alg in ASYMMETRIC_ALGORITHMS.iter().filter(|a| a.is_rsa()) {
+            assert!(!selects(&short, Some("k1"), alg), "{alg:?}");
+            assert!(selects(&enough, Some("k1"), alg), "{alg:?}");
+            assert!(!selects_with(&enough, Some("k1"), alg, 3072), "{alg:?}");
+        }
+        let large = json!([rsa_3072_key().with_kid("k1").jwk()]);
+        assert!(selects_with(
+            &large,
+            Some("k1"),
+            SigningAlgorithm::Rs256,
+            3072
+        ));
+    }
+
+    #[tokio::test]
+    async fn min_rsa_bits_3072_refuses_a_2048_bit_key() {
+        let cache = JwksCache::new(
+            reqwest::Client::new(),
+            Url::parse(UNREACHABLE).unwrap(),
+            JwksCacheConfig {
+                min_rsa_bits: 3072,
+                ..JwksCacheConfig::default()
+            },
+        );
+        cache
+            .prime_raw(&json!({ "keys": [rsa_jwk(RSA_KID), rsa_3072_key().jwk()] }).to_string())
+            .unwrap();
+        let err = verify(&cache, &sign_id_token(&rsa_key(), Some(RSA_KID), &claims()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Key(_)), "{err}");
+        let large = rsa_3072_key();
+        verify(&cache, &sign_id_token(&large, Some(large.kid()), &claims()))
+            .await
+            .expect("3072-bit key fits");
+    }
+
+    #[test]
     fn a_symmetric_key_never_fits() {
         let symmetric = json!([{ "kty": "oct", "kid": "k1", "k": "c2VjcmV0" }]);
-        for alg in ASYMMETRIC_ALGORITHMS {
+        for &alg in ASYMMETRIC_ALGORITHMS {
             assert!(!selects(&symmetric, Some("k1"), alg));
             assert!(!selects(&symmetric, None, alg));
         }
@@ -1052,6 +1207,31 @@ mod tests {
             (ed25519_key(), "ed"),
         ] {
             let claims = verify(&cache, &sign_id_token(&key, Some(kid), &claims()))
+                .await
+                .unwrap_or_else(|e| panic!("{:?}: {e}", key.algorithm()));
+            assert_eq!(claims["sub"], "alice");
+        }
+    }
+
+    #[tokio::test]
+    async fn es384_and_sha384_sha512_rsa_tokens_verify() {
+        let rsa = [
+            SigningAlgorithm::Rs384,
+            SigningAlgorithm::Rs512,
+            SigningAlgorithm::Ps384,
+            SigningAlgorithm::Ps512,
+        ]
+        .map(|alg| {
+            rsa_3072_key()
+                .with_algorithm(alg)
+                .with_kid(&format!("rsa-{}", alg.name()))
+        });
+        let mut keys: Vec<Value> = rsa.iter().map(|k| k.jwk().clone()).collect();
+        keys.push(ec_p384_key().jwk().clone());
+        let cache = primed(&Value::Array(keys));
+        for key in rsa.into_iter().chain([ec_p384_key()]) {
+            let token = sign_id_token(&key, Some(key.kid()), &claims());
+            let claims = verify(&cache, &token)
                 .await
                 .unwrap_or_else(|e| panic!("{:?}: {e}", key.algorithm()));
             assert_eq!(claims["sub"], "alice");
@@ -1158,7 +1338,7 @@ mod tests {
             ..TokenPolicy::new(ISSUER, CLIENT_ID)
         };
         cache
-            .verify::<Value>(&token, &lenient, &ASYMMETRIC_ALGORITHMS)
+            .verify::<Value>(&token, &lenient, ASYMMETRIC_ALGORITHMS)
             .await
             .expect("exp is optional under this policy");
 
@@ -1173,7 +1353,7 @@ mod tests {
             sign_id_token(&rsa_key(), Some(RSA_KID), &c)
         };
         cache
-            .verify::<Value>(&other_aud, &any_audience, &ASYMMETRIC_ALGORITHMS)
+            .verify::<Value>(&other_aud, &any_audience, ASYMMETRIC_ALGORITHMS)
             .await
             .expect("audience unchecked");
 
@@ -1183,7 +1363,7 @@ mod tests {
         };
         let token = sign_id_token(&rsa_key(), Some(RSA_KID), &claims());
         let err = cache
-            .verify::<Value>(&token, &needs_sid, &ASYMMETRIC_ALGORITHMS)
+            .verify::<Value>(&token, &needs_sid, ASYMMETRIC_ALGORITHMS)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Claims(_)), "{err}");
@@ -1211,7 +1391,7 @@ mod tests {
             (token_with("aud", json!([RESOURCE, CLIENT_ID])), "aud array"),
         ] {
             let err = cache
-                .verify::<Value>(&token, &refusing, &ASYMMETRIC_ALGORITHMS)
+                .verify::<Value>(&token, &refusing, ASYMMETRIC_ALGORITHMS)
                 .await
                 .expect_err(why);
             assert!(matches!(err, Error::Claims(_)), "{why}: {err}");
@@ -1220,7 +1400,7 @@ mod tests {
             .verify::<Value>(
                 &token_with("sub", json!("alice")),
                 &refusing,
-                &ASYMMETRIC_ALGORITHMS,
+                ASYMMETRIC_ALGORITHMS,
             )
             .await
             .expect("plain access token");
@@ -1233,7 +1413,7 @@ mod tests {
             .verify::<Value>(
                 &token_with("nonce", json!("n-1")),
                 &unchecked,
-                &ASYMMETRIC_ALGORITHMS,
+                ASYMMETRIC_ALGORITHMS,
             )
             .await
             .expect("shape not checked");
@@ -1249,7 +1429,7 @@ mod tests {
             c[field] = json!("x");
             let token = sign_id_token(&rsa_key(), Some(RSA_KID), &c);
             let err = cache
-                .verify::<Value>(&token, &any_audience, &ASYMMETRIC_ALGORITHMS)
+                .verify::<Value>(&token, &any_audience, ASYMMETRIC_ALGORITHMS)
                 .await
                 .expect_err(field);
             assert!(matches!(err, Error::Claims(_)), "{field}: {err}");
@@ -1265,7 +1445,7 @@ mod tests {
             ..TokenPolicy::new(ISSUER, CLIENT_ID)
         };
         let err = cache(&url)
-            .verify::<Value>(&token, &empty, &ASYMMETRIC_ALGORITHMS)
+            .verify::<Value>(&token, &empty, ASYMMETRIC_ALGORITHMS)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Claims(_)), "{err}");
@@ -1276,14 +1456,14 @@ mod tests {
             ..empty
         };
         primed(&json!([rsa_jwk(RSA_KID)]))
-            .verify::<Value>(&token, &opted_in, &ASYMMETRIC_ALGORITHMS)
+            .verify::<Value>(&token, &opted_in, ASYMMETRIC_ALGORITHMS)
             .await
             .expect("audience unchecked by opt-in");
     }
 
     #[test]
     fn validation_pins_exactly_one_algorithm() {
-        for alg in ASYMMETRIC_ALGORITHMS {
+        for &alg in ASYMMETRIC_ALGORITHMS {
             let validation = TokenPolicy::new(ISSUER, CLIENT_ID).validation(alg);
             assert_eq!(validation.algorithms, vec![alg.to_jsonwebtoken()]);
         }

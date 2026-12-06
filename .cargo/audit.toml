@@ -1,0 +1,9 @@
+[advisories]
+ignore = [
+    # rsa: Marvin timing attack needs private-key operations; only public keys are used.
+    "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5: timing leaks on secret operands; verification handles none.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4: the affected AVX-512 backend only builds on nightly.
+    "RUSTSEC-2026-0620",
+]

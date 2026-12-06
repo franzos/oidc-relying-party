@@ -7,26 +7,47 @@ use serde::{Deserialize, Serialize};
 ///
 /// HMAC and `none` are not representable (RFC 8725 §3.1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SigningAlgorithm {
     /// RSASSA-PKCS1-v1_5 with SHA-256.
     #[serde(rename = "RS256")]
     Rs256,
+    /// RSASSA-PKCS1-v1_5 with SHA-384.
+    #[serde(rename = "RS384")]
+    Rs384,
+    /// RSASSA-PKCS1-v1_5 with SHA-512.
+    #[serde(rename = "RS512")]
+    Rs512,
     /// RSASSA-PSS with SHA-256.
     #[serde(rename = "PS256")]
     Ps256,
+    /// RSASSA-PSS with SHA-384.
+    #[serde(rename = "PS384")]
+    Ps384,
+    /// RSASSA-PSS with SHA-512.
+    #[serde(rename = "PS512")]
+    Ps512,
     /// ECDSA on P-256 with SHA-256.
     #[serde(rename = "ES256")]
     Es256,
+    /// ECDSA on P-384 with SHA-384.
+    #[serde(rename = "ES384")]
+    Es384,
     /// `EdDSA` (Ed25519).
     #[serde(rename = "EdDSA")]
     EdDsa,
 }
 
 /// Every algorithm the crate accepts, in preference order.
-pub const ASYMMETRIC_ALGORITHMS: [SigningAlgorithm; 4] = [
+pub const ASYMMETRIC_ALGORITHMS: &[SigningAlgorithm] = &[
     SigningAlgorithm::Rs256,
+    SigningAlgorithm::Rs384,
+    SigningAlgorithm::Rs512,
     SigningAlgorithm::Ps256,
+    SigningAlgorithm::Ps384,
+    SigningAlgorithm::Ps512,
     SigningAlgorithm::Es256,
+    SigningAlgorithm::Es384,
     SigningAlgorithm::EdDsa,
 ];
 
@@ -36,21 +57,34 @@ impl SigningAlgorithm {
     pub fn name(self) -> &'static str {
         match self {
             Self::Rs256 => "RS256",
+            Self::Rs384 => "RS384",
+            Self::Rs512 => "RS512",
             Self::Ps256 => "PS256",
+            Self::Ps384 => "PS384",
+            Self::Ps512 => "PS512",
             Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
             Self::EdDsa => "EdDSA",
         }
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        ASYMMETRIC_ALGORITHMS.into_iter().find(|a| a.name() == name)
+        ASYMMETRIC_ALGORITHMS
+            .iter()
+            .copied()
+            .find(|a| a.name() == name)
     }
 
     pub(crate) fn to_jsonwebtoken(self) -> jsonwebtoken::Algorithm {
         match self {
             Self::Rs256 => jsonwebtoken::Algorithm::RS256,
+            Self::Rs384 => jsonwebtoken::Algorithm::RS384,
+            Self::Rs512 => jsonwebtoken::Algorithm::RS512,
             Self::Ps256 => jsonwebtoken::Algorithm::PS256,
+            Self::Ps384 => jsonwebtoken::Algorithm::PS384,
+            Self::Ps512 => jsonwebtoken::Algorithm::PS512,
             Self::Es256 => jsonwebtoken::Algorithm::ES256,
+            Self::Es384 => jsonwebtoken::Algorithm::ES384,
             Self::EdDsa => jsonwebtoken::Algorithm::EdDSA,
         }
     }
@@ -58,10 +92,22 @@ impl SigningAlgorithm {
     pub(crate) fn to_core(self) -> CoreJwsSigningAlgorithm {
         match self {
             Self::Rs256 => CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            Self::Rs384 => CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384,
+            Self::Rs512 => CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512,
             Self::Ps256 => CoreJwsSigningAlgorithm::RsaSsaPssSha256,
+            Self::Ps384 => CoreJwsSigningAlgorithm::RsaSsaPssSha384,
+            Self::Ps512 => CoreJwsSigningAlgorithm::RsaSsaPssSha512,
             Self::Es256 => CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+            Self::Es384 => CoreJwsSigningAlgorithm::EcdsaP384Sha384,
             Self::EdDsa => CoreJwsSigningAlgorithm::EdDsa,
         }
+    }
+
+    pub(crate) fn is_rsa(self) -> bool {
+        matches!(
+            self,
+            Self::Rs256 | Self::Rs384 | Self::Rs512 | Self::Ps256 | Self::Ps384 | Self::Ps512
+        )
     }
 }
 
@@ -74,7 +120,8 @@ pub fn allowed_signing_algorithms(advertised: &[String]) -> Vec<SigningAlgorithm
         return vec![SigningAlgorithm::Rs256];
     }
     ASYMMETRIC_ALGORITHMS
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|a| {
             advertised
                 .iter()
@@ -110,20 +157,33 @@ mod tests {
 
     #[test]
     fn allowed_signing_algs_keep_preference_order() {
+        let reversed: Vec<String> = ASYMMETRIC_ALGORITHMS
+            .iter()
+            .rev()
+            .map(|a| a.name().to_owned())
+            .collect();
         assert_eq!(
-            allowed_signing_algorithms(&strs(&["EdDSA", "ES256", "PS256", "RS256"])),
+            allowed_signing_algorithms(&reversed),
             ASYMMETRIC_ALGORITHMS.to_vec()
         );
     }
 
     #[test]
     fn allowed_signing_algs_match_names_exactly() {
-        assert!(allowed_signing_algorithms(&strs(&["rs256", "eddsa", "ES384"])).is_empty());
+        assert!(allowed_signing_algorithms(&strs(&["rs256", "eddsa", "es384"])).is_empty());
+    }
+
+    #[test]
+    fn es512_and_other_unsupported_algs_are_ignored() {
+        assert_eq!(
+            allowed_signing_algorithms(&strs(&["ES512", "ES256K", "RSA1_5", "ES384"])),
+            vec![SigningAlgorithm::Es384]
+        );
     }
 
     #[test]
     fn name_round_trips_through_parser_and_serde() {
-        for alg in ASYMMETRIC_ALGORITHMS {
+        for &alg in ASYMMETRIC_ALGORITHMS {
             assert_eq!(SigningAlgorithm::from_name(alg.name()), Some(alg));
             let json = serde_json::to_string(&alg).unwrap();
             assert_eq!(json, format!("\"{}\"", alg.name()));
@@ -136,7 +196,7 @@ mod tests {
 
     #[test]
     fn conversions_agree_on_the_jwa_name() {
-        for alg in ASYMMETRIC_ALGORITHMS {
+        for &alg in ASYMMETRIC_ALGORITHMS {
             assert_eq!(format!("{:?}", alg.to_jsonwebtoken()), alg.name());
             assert_eq!(
                 serde_json::to_value(alg.to_core()).unwrap(),

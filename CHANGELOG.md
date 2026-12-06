@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.0] - 2026-12-06
+
+### Added
+- `DiscoveryConfig::signing_algorithms` to narrow the accepted signing algorithms
+- ES384, RS384, RS512, PS384 and PS512
+- `JwksCacheConfig::min_rsa_bits` (default 2048) and `JwksCacheConfig::max_stale`
+- `rsa_3072_key`, `ec_p384_key` and `FixtureKey::with_algorithm` in `test-support`
+
+### Changed
+- `SigningAlgorithm`, `DiscoveryConfig` and `JwksCacheConfig` are `#[non_exhaustive]`
+- `ASYMMETRIC_ALGORITHMS` is a slice
+- `http` issuers and endpoints are accepted on loopback hosts only
+- RSA keys below 2048 bits are refused
+- `IdTokenPolicy` redacts `client_secret` in `Debug`
+
+### Fixed
+- rustls, rustls-webpki and webpki-roots updated past open RustSec advisories
+
 ## [0.3.0] - 2026-10-26
 
 ### Added
