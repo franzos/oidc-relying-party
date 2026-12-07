@@ -55,7 +55,7 @@ pub struct DiscoveryConfig {
     pub token_endpoint_auth_method: Option<ClientAuthMethod>,
     /// Narrows the accepted signing algorithms to these; `None` accepts every supported one.
     pub signing_algorithms: Option<Vec<SigningAlgorithm>>,
-    /// Accepts an `http` issuer on any host, not only loopback; for local container setups.
+    /// Accepts an `http` issuer and its endpoints on any host, not only loopback; for local container setups.
     pub allow_insecure_http: bool,
 }
 

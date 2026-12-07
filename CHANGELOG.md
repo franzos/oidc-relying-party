@@ -3,7 +3,7 @@
 ## [0.4.1] - 2026-12-07
 
 ### Added
-- `DiscoveryConfig::allow_insecure_http` accepts an `http` issuer on any host
+- `DiscoveryConfig::allow_insecure_http` accepts an `http` issuer and its endpoints on any host
 
 ## [0.4.0] - 2026-12-06
 
