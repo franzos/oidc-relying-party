@@ -55,6 +55,8 @@ pub struct DiscoveryConfig {
     pub token_endpoint_auth_method: Option<ClientAuthMethod>,
     /// Narrows the accepted signing algorithms to these; `None` accepts every supported one.
     pub signing_algorithms: Option<Vec<SigningAlgorithm>>,
+    /// Accepts an `http` issuer on any host, not only loopback; for local container setups.
+    pub allow_insecure_http: bool,
 }
 
 /// Validated provider metadata.
@@ -164,7 +166,8 @@ struct ProviderMetadata {
 /// Fetches `{issuer}/.well-known/openid-configuration` once and validates it.
 ///
 /// The advertised `issuer` must equal `issuer` exactly. An `http` issuer is
-/// accepted only on a loopback host. Required endpoints that fail URL validation
+/// accepted only on a loopback host unless [`DiscoveryConfig::allow_insecure_http`]
+/// is set. Required endpoints that fail URL validation
 /// are an error; optional ones are dropped with a warning. The signing algorithms
 /// are the supported ones the IdP advertises, narrowed by
 /// [`DiscoveryConfig::signing_algorithms`].
@@ -179,10 +182,19 @@ pub async fn discover(
     issuer: &str,
     config: &DiscoveryConfig,
 ) -> Result<Discovery> {
-    let issuer_url = validate_url(issuer, true).ok_or_else(|| {
+    let issuer_http = if config.allow_insecure_http {
+        Http::Any
+    } else {
+        Http::Loopback
+    };
+    let issuer_url = validate_url(issuer, issuer_http).ok_or_else(|| {
         Error::InvalidUrl("issuer must be an https URL, or http on a loopback host".into())
     })?;
-    let allow_http = issuer_url.scheme() == "http";
+    let allow_http = if issuer_url.scheme() == "http" {
+        issuer_http
+    } else {
+        Http::Never
+    };
 
     let url = format!(
         "{}/.well-known/openid-configuration",
@@ -450,12 +462,22 @@ impl DiscoveryHandle {
     }
 }
 
-/// An absolute https URL, or http on a loopback host when `allow_http`, with a
-/// host and no userinfo.
-fn validate_url(raw: &str, allow_http: bool) -> Option<Url> {
+#[derive(Clone, Copy)]
+enum Http {
+    Never,
+    Loopback,
+    Any,
+}
+
+/// An absolute https URL, or http as far as `http` allows, with a host and no userinfo.
+fn validate_url(raw: &str, http: Http) -> Option<Url> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    let scheme_ok = parsed.scheme() == "https"
-        || (allow_http && parsed.scheme() == "http" && is_loopback(&parsed));
+    let http_ok = match http {
+        Http::Never => false,
+        Http::Loopback => is_loopback(&parsed),
+        Http::Any => true,
+    };
+    let scheme_ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && http_ok);
     if !scheme_ok || parsed.host_str().is_none_or(str::is_empty) {
         return None;
     }
@@ -515,14 +537,14 @@ mod tests {
 
     #[test]
     fn validate_discovery_url_https_always_ok() {
-        assert!(validate_url("https://idp.example.com/logout", false).is_some());
-        assert!(validate_url("https://idp.example.com/logout", true).is_some());
+        assert!(validate_url("https://idp.example.com/logout", Http::Never).is_some());
+        assert!(validate_url("https://idp.example.com/logout", Http::Loopback).is_some());
     }
 
     #[test]
     fn validate_discovery_url_http_only_when_allowed() {
-        assert!(validate_url("http://127.0.0.1:4444/x", false).is_none());
-        assert!(validate_url("http://127.0.0.1:4444/x", true).is_some());
+        assert!(validate_url("http://127.0.0.1:4444/x", Http::Never).is_none());
+        assert!(validate_url("http://127.0.0.1:4444/x", Http::Loopback).is_some());
     }
 
     #[test]
@@ -534,7 +556,7 @@ mod tests {
             "http://127.10.0.2:80/x",
             "http://[::1]:4444/x",
         ] {
-            assert!(validate_url(url, true).is_some(), "{url}");
+            assert!(validate_url(url, Http::Loopback).is_some(), "{url}");
         }
         for url in [
             "http://host.containers.internal:4444/x",
@@ -543,8 +565,26 @@ mod tests {
             "http://10.0.0.1/x",
             "http://[::ffff:127.0.0.1]/x",
         ] {
-            assert!(validate_url(url, true).is_none(), "{url}");
+            assert!(validate_url(url, Http::Loopback).is_none(), "{url}");
         }
+    }
+
+    #[test]
+    fn validate_discovery_url_http_on_any_host_when_opted_in() {
+        assert!(validate_url("http://host.containers.internal:4444/x", Http::Any).is_some());
+        assert!(validate_url("http://user@idp.example.com/x", Http::Any).is_none());
+    }
+
+    #[tokio::test]
+    async fn discover_accepts_an_http_issuer_off_loopback_when_opted_in() {
+        let config = DiscoveryConfig {
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        let err = discover(&reqwest::Client::new(), "http://idp.invalid", &config)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Http(_)), "{err}");
     }
 
     #[tokio::test]
@@ -573,12 +613,12 @@ mod tests {
 
     #[test]
     fn validate_discovery_url_rejects_non_web_schemes_and_userinfo() {
-        assert!(validate_url("javascript:alert(1)", true).is_none());
-        assert!(validate_url("data:text/html,x", true).is_none());
-        assert!(validate_url("https://user:pw@idp.example.com/x", true).is_none());
-        assert!(validate_url("https://user@idp.example.com/x", true).is_none());
-        assert!(validate_url("", true).is_none());
-        assert!(validate_url("/relative/path", true).is_none());
+        assert!(validate_url("javascript:alert(1)", Http::Loopback).is_none());
+        assert!(validate_url("data:text/html,x", Http::Loopback).is_none());
+        assert!(validate_url("https://user:pw@idp.example.com/x", Http::Loopback).is_none());
+        assert!(validate_url("https://user@idp.example.com/x", Http::Loopback).is_none());
+        assert!(validate_url("", Http::Loopback).is_none());
+        assert!(validate_url("/relative/path", Http::Loopback).is_none());
     }
 
     #[test]
