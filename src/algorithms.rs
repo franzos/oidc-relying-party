@@ -51,6 +51,17 @@ pub const ASYMMETRIC_ALGORITHMS: &[SigningAlgorithm] = &[
     SigningAlgorithm::EdDsa,
 ];
 
+/// The algorithms accepted by default: [`ASYMMETRIC_ALGORITHMS`] without ES256 and `EdDSA`.
+pub const DEFAULT_ALGORITHMS: &[SigningAlgorithm] = &[
+    SigningAlgorithm::Rs256,
+    SigningAlgorithm::Rs384,
+    SigningAlgorithm::Rs512,
+    SigningAlgorithm::Ps256,
+    SigningAlgorithm::Ps384,
+    SigningAlgorithm::Ps512,
+    SigningAlgorithm::Es384,
+];
+
 impl SigningAlgorithm {
     /// The JWA name, as it appears in a JOSE header and in discovery.
     #[must_use]
@@ -113,7 +124,7 @@ impl SigningAlgorithm {
 
 /// [`ASYMMETRIC_ALGORITHMS`] intersected with the advertised
 /// `id_token_signing_alg_values_supported`; RS256 alone when nothing is advertised
-/// (OIDC Core 15.1).
+/// (OIDC Core 15.1). Discovery narrows this further to the configured or default set.
 #[must_use]
 pub fn allowed_signing_algorithms(advertised: &[String]) -> Vec<SigningAlgorithm> {
     if advertised.is_empty() {
@@ -179,6 +190,22 @@ mod tests {
             allowed_signing_algorithms(&strs(&["ES512", "ES256K", "RSA1_5", "ES384"])),
             vec![SigningAlgorithm::Es384]
         );
+    }
+
+    #[test]
+    fn default_algorithms_leave_out_only_256_bit_curves() {
+        let left_out: Vec<_> = ASYMMETRIC_ALGORITHMS
+            .iter()
+            .copied()
+            .filter(|a| !DEFAULT_ALGORITHMS.contains(a))
+            .collect();
+        assert_eq!(
+            left_out,
+            vec![SigningAlgorithm::Es256, SigningAlgorithm::EdDsa]
+        );
+        assert!(DEFAULT_ALGORITHMS
+            .iter()
+            .all(|a| ASYMMETRIC_ALGORITHMS.contains(a)));
     }
 
     #[test]

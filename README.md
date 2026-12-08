@@ -25,10 +25,10 @@ The only HTTP calls it makes are discovery, JWKS, token exchange, refresh and re
 
 ```toml
 [dependencies]
-oidc-relying-party = "0.4"
+oidc-relying-party = "0.5"
 
 [dev-dependencies]
-oidc-relying-party = { version = "0.4", features = ["test-support"] }
+oidc-relying-party = { version = "0.5", features = ["test-support"] }
 ```
 
 ### Discovery and the key cache
@@ -79,7 +79,21 @@ let handle = DiscoveryHandle::connect(reqwest::Client::new(), "https://idp.examp
 # Ok(()) }
 ```
 
-`signing_algorithms` only narrows: discovery keeps the supported algorithms the IdP advertises that are also in your list, never one the IdP doesn't advertise. When nothing is left, discovery fails with `Error::Discovery`. `DiscoveryHandle` applies the list again on every refresh. `None`, the default, accepts every supported algorithm the IdP advertises.
+Discovery keeps the supported algorithms the IdP advertises that are also in `signing_algorithms`, never one the IdP doesn't advertise. When nothing is left, discovery fails with `Error::Discovery`. `DiscoveryHandle` applies the list again on every refresh. `None`, the default, uses `DEFAULT_ALGORITHMS`: every supported algorithm except ES256 and EdDSA.
+
+ES256 (P-256) and EdDSA (Ed25519) run on 256-bit curves, which this crate doesn't treat as a safe default. They stay supported; list them to accept them:
+
+```rust
+use oidc_relying_party::algorithms::{SigningAlgorithm, DEFAULT_ALGORITHMS};
+use oidc_relying_party::discovery::DiscoveryConfig;
+
+let mut algorithms = DEFAULT_ALGORITHMS.to_vec();
+algorithms.extend([SigningAlgorithm::Es256, SigningAlgorithm::EdDsa]);
+let mut discovery = DiscoveryConfig::default();
+discovery.signing_algorithms = Some(algorithms);
+```
+
+When the IdP advertises only ES256 or EdDSA and `signing_algorithms` is `None`, discovery fails with an error that points at `DiscoveryConfig::signing_algorithms`.
 
 `min_rsa_bits` (2048 by default, per RFC 7518 §3.3) is the smallest RSA modulus a key may have; smaller keys never get selected. `max_stale` bounds how long the last key set is used while refreshes fail: once it's older than `ttl + max_stale`, verification fails with `Error::Key` until a fetch succeeds. `None`, the default, keeps using it.
 
@@ -234,7 +248,7 @@ Here's what gets checked, and refused.
 
 Key selection, for every token kind:
 
-- Only RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384 and EdDSA, intersected with `id_token_signing_alg_values_supported` and, when set, `DiscoveryConfig::signing_algorithms`; RS256 alone when discovery lists none. HMAC and `none` are refused before any key is looked up. ES512 isn't supported: neither `jsonwebtoken` nor `openidconnect` verifies P-521.
+- By default only RS256, RS384, RS512, PS256, PS384, PS512 and ES384. ES256 and EdDSA only when listed in `DiscoveryConfig::signing_algorithms`, since 256-bit curves aren't treated as a safe default. Either set is intersected with `id_token_signing_alg_values_supported`; RS256 alone when discovery lists none. HMAC and `none` are refused before any key is looked up. ES512 isn't supported: neither `jsonwebtoken` nor `openidconnect` verifies P-521.
 - The verifier is built with exactly one algorithm, the token header's, after the allow-list check.
 - A key with `use` other than `sig` never fits. A key with its own `alg` fits only that algorithm. The key type and curve must match the algorithm (P-256 for ES256, P-384 for ES384). An RSA key with a modulus below `min_rsa_bits` never fits.
 - An Ed25519 key whose `x` is not 43 base64url characters is refused (`jsonwebtoken` panics on it).

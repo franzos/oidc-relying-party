@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0] - 2026-12-08
+
+### Added
+- `DEFAULT_ALGORITHMS`, the signing algorithms accepted by default
+
+### Changed
+- ES256 and EdDSA are accepted only when listed in `signing_algorithms`
+- Discovery names the opt-in when the IdP advertises only those
+
 ## [0.4.1] - 2026-12-07
 
 ### Added

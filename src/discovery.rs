@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::algorithms::{allowed_signing_algorithms, SigningAlgorithm};
+use crate::algorithms::{allowed_signing_algorithms, SigningAlgorithm, DEFAULT_ALGORITHMS};
 use crate::jwks::{JwksCache, JwksCacheConfig};
 use crate::{Error, Result};
 
@@ -53,7 +53,7 @@ impl ClientAuthMethod {
 pub struct DiscoveryConfig {
     /// Forces the token-endpoint auth method instead of negotiating it from discovery.
     pub token_endpoint_auth_method: Option<ClientAuthMethod>,
-    /// Narrows the accepted signing algorithms to these; `None` accepts every supported one.
+    /// Accepted signing algorithms, intersected with the advertised ones; `None` uses [`DEFAULT_ALGORITHMS`].
     pub signing_algorithms: Option<Vec<SigningAlgorithm>>,
     /// Accepts an `http` issuer and its endpoints on any host, not only loopback; for local container setups.
     pub allow_insecure_http: bool,
@@ -169,8 +169,8 @@ struct ProviderMetadata {
 /// accepted only on a loopback host unless [`DiscoveryConfig::allow_insecure_http`]
 /// is set. Required endpoints that fail URL validation
 /// are an error; optional ones are dropped with a warning. The signing algorithms
-/// are the supported ones the IdP advertises, narrowed by
-/// [`DiscoveryConfig::signing_algorithms`].
+/// are the supported ones the IdP advertises that are in
+/// [`DiscoveryConfig::signing_algorithms`], or in [`DEFAULT_ALGORITHMS`] when it is `None`.
 ///
 /// # Errors
 ///
@@ -251,6 +251,18 @@ pub async fn discover(
                     .into(),
             ));
         }
+    } else {
+        if !signing_algorithms
+            .iter()
+            .any(|a| DEFAULT_ALGORITHMS.contains(a))
+        {
+            let names: Vec<&str> = signing_algorithms.iter().map(|a| a.name()).collect();
+            return Err(Error::Discovery(format!(
+                "the IdP advertises only {}; 256-bit curve algorithms are accepted only when listed in DiscoveryConfig::signing_algorithms",
+                names.join(" and ")
+            )));
+        }
+        signing_algorithms.retain(|a| DEFAULT_ALGORITHMS.contains(a));
     }
 
     Ok(Discovery {
@@ -525,9 +537,10 @@ fn resolve_token_auth_method(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithms::ASYMMETRIC_ALGORITHMS;
     use crate::jwks::TokenPolicy;
     use crate::test_support::{
-        ec_key, id_token_claims, jwks, rsa_key, sign_id_token, FakeIdp, FixtureKey,
+        ec_key, ed25519_key, id_token_claims, jwks, rsa_key, sign_id_token, FakeIdp, FixtureKey,
     };
     use serde_json::{json, Value};
 
@@ -766,10 +779,7 @@ mod tests {
             d.id_token_signing_alg_values_supported,
             strs(&["HS256", "ES256", "RS256", "XS999"])
         );
-        assert_eq!(
-            d.signing_algorithms,
-            vec![SigningAlgorithm::Rs256, SigningAlgorithm::Es256]
-        );
+        assert_eq!(d.signing_algorithms, vec![SigningAlgorithm::Rs256]);
         assert_eq!(d.token_endpoint_auth_method, ClientAuthMethod::Basic);
     }
 
@@ -935,6 +945,58 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::Discovery(_)), "{err}");
+        assert!(err.to_string().contains("no acceptable"), "{err}");
+    }
+
+    fn all_supported() -> Value {
+        let names: Vec<&str> = ASYMMETRIC_ALGORITHMS.iter().map(|a| a.name()).collect();
+        json!({ "id_token_signing_alg_values_supported": names })
+    }
+
+    #[tokio::test]
+    async fn discover_default_excludes_es256_and_eddsa() {
+        let d = discover_with(all_supported(), &DiscoveryConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(d.signing_algorithms, DEFAULT_ALGORITHMS.to_vec());
+        assert!(!d.signing_algorithms.contains(&SigningAlgorithm::Es256));
+        assert!(!d.signing_algorithms.contains(&SigningAlgorithm::EdDsa));
+    }
+
+    #[tokio::test]
+    async fn discover_allowlist_opts_into_es256_and_eddsa() {
+        let d = discover_with(
+            all_supported(),
+            &allowlist(&[SigningAlgorithm::EdDsa, SigningAlgorithm::Es256]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            d.signing_algorithms,
+            vec![SigningAlgorithm::Es256, SigningAlgorithm::EdDsa]
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_with_only_256_bit_curves_advertised_names_the_opt_in() {
+        for (advertised, names) in [
+            (json!(["ES256"]), "only ES256;"),
+            (json!(["ES256", "HS256", "EdDSA"]), "only ES256 and EdDSA;"),
+        ] {
+            let extra = json!({ "id_token_signing_alg_values_supported": advertised });
+            let err = discover_with(extra.clone(), &DiscoveryConfig::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Discovery(_)), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains(names), "{msg}");
+            assert!(msg.contains("DiscoveryConfig::signing_algorithms"), "{msg}");
+
+            let d = discover_with(extra, &allowlist(&[SigningAlgorithm::Es256]))
+                .await
+                .unwrap();
+            assert_eq!(d.signing_algorithms, vec![SigningAlgorithm::Es256]);
+        }
     }
 
     #[tokio::test]
@@ -1235,10 +1297,17 @@ mod tests {
         );
     }
 
+    fn with_es256() -> DiscoveryHandleConfig {
+        DiscoveryHandleConfig {
+            discovery: allowlist(&[SigningAlgorithm::Rs256, SigningAlgorithm::Es256]),
+            ..DiscoveryHandleConfig::default()
+        }
+    }
+
     #[tokio::test]
     async fn handle_refresh_moves_the_key_cache_with_jwks_uri() {
         let mut idp = rsa_idp(&[SigningAlgorithm::Rs256, SigningAlgorithm::Es256]).await;
-        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let handle = connect(&idp, with_es256()).await;
         verify_with(&handle, &rsa_key()).await.unwrap();
 
         let mut other = mockito::Server::new_async().await;
@@ -1261,7 +1330,7 @@ mod tests {
     #[tokio::test]
     async fn handle_refresh_with_the_same_jwks_uri_keeps_the_key_set() {
         let mut idp = rsa_idp(&[SigningAlgorithm::Rs256, SigningAlgorithm::Es256]).await;
-        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let handle = connect(&idp, with_es256()).await;
         verify_with(&handle, &rsa_key()).await.unwrap();
 
         idp.set_jwks(&jwks(&[ec_key()])).await;
@@ -1333,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn handle_refresh_rederives_the_algorithm_set() {
         let mut idp = rsa_idp(&[SigningAlgorithm::Rs256]).await;
-        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+        let handle = connect(&idp, with_es256()).await;
         assert_eq!(
             handle.current().signing_algorithms,
             vec![SigningAlgorithm::Rs256]
@@ -1379,6 +1448,40 @@ mod tests {
         verify_with(&handle, &rsa_key()).await.unwrap();
         let err = verify_with(&handle, &ec_key()).await.unwrap_err();
         assert!(matches!(err, Error::InvalidToken(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn handle_refresh_keeps_the_default_exclusion() {
+        let mut idp = FakeIdp::start(
+            &[SigningAlgorithm::Rs256],
+            &jwks(&[rsa_key(), ec_key(), ed25519_key()]),
+            json!({}),
+        )
+        .await;
+        let handle = connect(&idp, DiscoveryHandleConfig::default()).await;
+
+        idp.set_discovery(all_supported()).await;
+        handle.refresh().await.unwrap();
+        assert_eq!(
+            handle.current().signing_algorithms,
+            DEFAULT_ALGORITHMS.to_vec()
+        );
+        verify_with(&handle, &rsa_key()).await.unwrap();
+        for key in [ec_key(), ed25519_key()] {
+            let err = verify_with(&handle, &key).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidToken(_)), "{err}");
+        }
+
+        let before = handle.current();
+        idp.set_discovery(json!({ "id_token_signing_alg_values_supported": ["ES256", "EdDSA"] }))
+            .await;
+        let err = handle.refresh().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("DiscoveryConfig::signing_algorithms"),
+            "{err}"
+        );
+        assert!(Arc::ptr_eq(&before, &handle.current()));
     }
 
     #[tokio::test]

@@ -309,10 +309,16 @@ pub(crate) mod tests {
 
     /// Discovery and a JWKS cache for `idp`.
     pub(crate) async fn provider(idp: &FakeIdp) -> (Discovery, JwksCache) {
+        provider_with(idp, &DiscoveryConfig::default()).await
+    }
+
+    /// Discovery under `config` and a JWKS cache for `idp`.
+    pub(crate) async fn provider_with(
+        idp: &FakeIdp,
+        config: &DiscoveryConfig,
+    ) -> (Discovery, JwksCache) {
         let http = reqwest::Client::new();
-        let discovery = discover(&http, &idp.issuer(), &DiscoveryConfig::default())
-            .await
-            .unwrap();
+        let discovery = discover(&http, &idp.issuer(), config).await.unwrap();
         let cache = JwksCache::new(http, discovery.jwks_uri.clone(), JwksCacheConfig::default());
         (discovery, cache)
     }
@@ -359,7 +365,12 @@ pub(crate) mod tests {
             Some(ec_key().kid()),
             &id_claims(&idp, json!(CLIENT_ID), None),
         );
-        let claims = verify(&idp, &jwt, &policy(&[]))
+        let config = DiscoveryConfig {
+            signing_algorithms: Some(vec![SigningAlgorithm::Es256]),
+            ..DiscoveryConfig::default()
+        };
+        let (discovery, cache) = provider_with(&idp, &config).await;
+        let claims = verify_id_token(&cache, &discovery, &jwt, Some("n"), None, &policy(&[]))
             .await
             .expect("ES256 id_token");
         assert_eq!(claims.subject, "u1");

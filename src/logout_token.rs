@@ -177,7 +177,8 @@ pub(crate) fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id_token::tests::provider;
+    use crate::discovery::DiscoveryConfig;
+    use crate::id_token::tests::{provider, provider_with};
     use crate::test_support::{
         ec_key, jwks, logout_token_claims, rsa_key, sign_hs256, sign_logout_token, unix_now,
         FakeIdp,
@@ -581,7 +582,20 @@ mod tests {
         )
         .await;
         let token = sign_logout_token(&ec_key(), Some(ec_key().kid()), None, &claims(&idp));
-        validate(&idp, &token).await.expect("ES256 logout token");
+        assert!(matches!(
+            validate(&idp, &token).await,
+            Err(Error::InvalidToken(_))
+        ));
+
+        let config = DiscoveryConfig {
+            signing_algorithms: Some(vec![SigningAlgorithm::Rs256, SigningAlgorithm::Es256]),
+            ..DiscoveryConfig::default()
+        };
+        let (discovery, cache) = provider_with(&idp, &config).await;
+        let policy = LogoutTokenPolicy::new(idp.issuer(), AUD);
+        validate_logout_token(&cache, &discovery.signing_algorithms, &policy, &token)
+            .await
+            .expect("ES256 logout token");
     }
 
     #[tokio::test]
