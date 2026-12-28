@@ -11,6 +11,7 @@
 - Authorization request with PKCE S256, `nonce` and `state`.
 - Code exchange and refresh; a refresh result is classified as refreshed, `invalid_grant`, ID token rejected (bad signature or a different `sub`), or transient.
 - Back-channel logout-token validation (Back-Channel Logout 1.0 §2.6).
+- Verification of the account-deletion notices Forseti sends (RFC 8417 tokens, RISC `account-purged`), with the error codes of RFC 8935.
 - RP-initiated logout URL (RP-Initiated Logout 1.0 §2) and RFC 7009 revocation.
 - Authorization-response error codes (RFC 6749 §4.1.2.1, OIDC Core 3.1.2.6) as an enum with an `Other` case that drops unknown text, and the RFC 9207 `iss` check (required when the provider advertises it).
 - Unverified header and payload decode, for routing and logging only.
@@ -19,16 +20,16 @@
 
 Sessions, cookies, routes, storage and framework glue stay in your app. That includes the `jti` replay store, the `sid`-to-session mapping, PKCE verifier storage and the startup retry when the first discovery fails.
 
-The only HTTP calls it makes are discovery, JWKS, token exchange, refresh and revocation. No `openidconnect`, `oauth2` or `jsonwebtoken` type shows up in the public API, so you can upgrade those without touching your code.
+The only HTTP calls it makes are discovery, Forseti's configuration document, JWKS, token exchange, refresh and revocation. No `openidconnect`, `oauth2` or `jsonwebtoken` type shows up in the public API, so you can upgrade those without touching your code.
 
 ## Usage
 
 ```toml
 [dependencies]
-oidc-relying-party = "0.5"
+oidc-relying-party = "0.6"
 
 [dev-dependencies]
-oidc-relying-party = { version = "0.5", features = ["test-support"] }
+oidc-relying-party = { version = "0.6", features = ["test-support"] }
 ```
 
 ### Discovery and the key cache
@@ -198,6 +199,41 @@ let claims = validate_logout_token(jwks, &discovery.signing_algorithms, &policy,
 # Ok(()) }
 ```
 
+### Account-deletion notices from Forseti
+
+Forseti posts a signed notice to an app when a user deletes their account. Build one receiver at startup and pass it the raw request body:
+
+```rust,no_run
+use oidc_relying_party::security_event::{
+    SecurityEvent, SecurityEventConfig, SecurityEventError, SecurityEventReceiver,
+};
+
+# async fn run(body: &str) -> oidc_relying_party::Result<()> {
+let config = SecurityEventConfig::new(
+    "https://forseti.example",       // Forseti's own URL, the notice's iss
+    "my-client",
+    "https://forseti.example/hydra", // the OIDC issuer you sign in against
+);
+// No redirects: Forseti's keys must come from its own origin.
+let http = reqwest::Client::builder()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .unwrap();
+let receiver = SecurityEventReceiver::new(http, config)?;
+
+match receiver.verify(body).await {
+    Ok(SecurityEvent::AccountPurged { sub, jti }) => { /* remove the account, answer 202 */ let _ = (sub, jti); }
+    Ok(_) => { /* another event type: answer 202 */ }
+    Err(SecurityEventError::Rejected(rejection)) => { /* answer 400 */ let _json = serde_json::to_string(&rejection); }
+    Err(SecurityEventError::Unavailable(_)) => { /* answer 503 */ }
+}
+# Ok(()) }
+```
+
+- 202 has an empty body. 400 has the `Rejection` as `application/json` (`err` and `description`) and needs `Content-Language: en` (RFC 8935 §2.3).
+- `new` makes no request. The first notice fetches `/.well-known/forseti-configuration` and the key set, and only a success is cached, so the app can start while Forseti is down. After a failed attempt, notices get `Unavailable` for 15 seconds without another request.
+- Forseti resends the same notice for up to 72 hours, and `verify` accepts it every time. Dedupe on `jti` and answer a duplicate with 202. Record the `jti` in the same transaction as the removal, or after it, so the resend retries a removal that failed.
+
 ### Logout at the provider, and revocation
 
 ```rust,no_run
@@ -240,7 +276,7 @@ assert_eq!(AuthorizationErrorCode::parse("<script>"), AuthorizationErrorCode::Ot
 
 ### Tests
 
-The `test-support` feature enables `oidc_relying_party::test_support`: `FakeIdp` (discovery and JWKS on a local port), RSA (2048 and 3072 bit), EC (P-256 and P-384) and Ed25519 fixture keys, and the `sign_id_token` and `sign_logout_token` builders. Tests that use them run without network access.
+The `test-support` feature enables `oidc_relying_party::test_support`: `FakeIdp` (discovery and JWKS on a local port), RSA (2048 and 3072 bit), EC (P-256 and P-384) and Ed25519 fixture keys, and the `sign_id_token`, `sign_logout_token` and `sign_security_event` builders. `FakeIdp::serve_forseti` adds Forseti's configuration document and notice keys, `account_purged_claims` builds a notice's claims. Tests that use them run without network access.
 
 ## Security behaviour
 
@@ -278,6 +314,18 @@ Logout tokens, on top of the signature:
 - `events` must carry the back-channel logout event as a JSON object.
 - Any `nonce` member, `null` included, is refused.
 - At least one of `sub` and `sid`, with empty strings counting as absent; `jti` required.
+
+Account-deletion notices:
+
+- EdDSA and ES384 only, whatever `DiscoveryConfig::signing_algorithms` says; the key-selection rules above apply otherwise.
+- The configuration document's `issuer` must equal Forseti's URL without its trailing slash, and `webhook_jwks_uri` must be on the same origin. Otherwise every notice is `Unavailable`.
+- `typ` must be `secevent+jwt` or `application/secevent+jwt` (case-insensitive), `crit` absent (RFC 7515 §4.1.11), `jti` a non-empty string, `events` an object of objects, and `sub_id` in the `iss_sub` format: `invalid_request`.
+- An `alg` other than those two, a key that doesn't fit, or a `kid` that a fetch confirmed as absent: `invalid_key`. An unknown `kid` is `Unavailable` while the refetch fails, runs or waits for the cooldown.
+- A signature that doesn't verify: `authentication_failed`.
+- `iss` must equal Forseti's URL as one string: `invalid_issuer`. `aud` must contain the client id, as a string or an array: `invalid_audience`.
+- `sub_id.iss` must equal the configured OIDC issuer byte for byte, trailing slash included: `access_denied`.
+- `exp` and `iat` are not checked; the app's `jti` store bounds replay.
+- For any other event type the result is `SecurityEvent::Other`, without a subject.
 
 Errors never carry token contents or a provider's response body.
 

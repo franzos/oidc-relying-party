@@ -165,6 +165,31 @@ impl MatchedKey {
     pub(crate) fn jwk(&self) -> &serde_json::Value {
         &self.key.raw
     }
+
+    fn decode(&self, token: &str, validation: &Validation) -> Result<serde_json::Value> {
+        let key = DecodingKey::from_jwk(&self.key.jwk)
+            .map_err(|e| Error::Key(format!("unusable JWK: {e}")))?;
+        Ok(decode(token, &key, validation)
+            .map_err(decode_error)?
+            .claims)
+    }
+}
+
+/// Why no key was found for a token.
+#[derive(Debug)]
+pub(crate) struct KeyMiss {
+    pub(crate) error: Error,
+    /// The set can't settle it: it isn't usable, or no fetch has confirmed that the `kid` is absent.
+    pub(crate) undecided: bool,
+}
+
+impl From<Error> for KeyMiss {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            undecided: false,
+        }
+    }
 }
 
 /// A provider's JWKS, fetched lazily and cached. Cheap to clone.
@@ -227,8 +252,12 @@ impl JwksCache {
     /// [`Error::Http`] when the request fails, [`Error::Jwks`] for a non-success
     /// status, an oversized body or a body that is not a JWKS.
     pub async fn prime(&self) -> Result<()> {
-        let _guard = self.inner.fetch_lock.lock().await;
-        self.fetch().await.map(drop)
+        let cache = self.clone();
+        detached(async move {
+            let _guard = cache.inner.fetch_lock.lock().await;
+            cache.fetch().await.map(drop)
+        })
+        .await?
     }
 
     /// The URL keys are fetched from.
@@ -273,11 +302,7 @@ impl JwksCache {
             ));
         }
         let matched = self.key_for_token(token, allowed).await?;
-        let key = DecodingKey::from_jwk(&matched.key.jwk)
-            .map_err(|e| Error::Key(format!("unusable JWK: {e}")))?;
-        let claims: serde_json::Value = decode(token, &key, &policy.validation(matched.algorithm))
-            .map_err(decode_error)?
-            .claims;
+        let claims = matched.decode(token, &policy.validation(matched.algorithm))?;
         if let Some(missing) = policy.required_claims.iter().find(|c| {
             claims
                 .get(c.as_str())
@@ -297,12 +322,36 @@ impl JwksCache {
             .map_err(|_| Error::Claims("claims do not have the expected shape".into()))
     }
 
+    /// The claims of `token` once its signature verifies; no claim is checked.
+    pub(crate) async fn verify_signature(
+        &self,
+        token: &str,
+        allowed: &[SigningAlgorithm],
+    ) -> std::result::Result<serde_json::Value, KeyMiss> {
+        let matched = self.find_key(token, allowed).await?;
+        let mut validation = Validation::new(matched.algorithm.to_jsonwebtoken());
+        validation.required_spec_claims.clear();
+        validation.validate_exp = false;
+        validation.validate_aud = false;
+        Ok(matched.decode(token, &validation)?)
+    }
+
     /// The key that verifies `token`, refreshing the set when the rules allow it.
     pub(crate) async fn key_for_token(
         &self,
         token: &str,
         allowed: &[SigningAlgorithm],
     ) -> Result<MatchedKey> {
+        self.find_key(token, allowed)
+            .await
+            .map_err(|miss| miss.error)
+    }
+
+    async fn find_key(
+        &self,
+        token: &str,
+        allowed: &[SigningAlgorithm],
+    ) -> std::result::Result<MatchedKey, KeyMiss> {
         let header = decode_header(token)
             .map_err(|_| Error::InvalidToken("malformed JOSE header".into()))?;
         let algorithm = ASYMMETRIC_ALGORITHMS
@@ -315,11 +364,15 @@ impl JwksCache {
             })?;
         let kid = header.kid.as_deref();
         self.refresh(kid).await;
+        let unusable = |reason: &str| KeyMiss {
+            error: Error::Key(reason.into()),
+            undecided: true,
+        };
         let snapshot = self
             .snapshot()
-            .ok_or_else(|| Error::Key("no JWKS available".into()))?;
+            .ok_or_else(|| unusable("no JWKS available"))?;
         if self.past_max_stale(&snapshot) {
-            return Err(Error::Key("JWKS is past its max_stale limit".into()));
+            return Err(unusable("JWKS is past its max_stale limit"));
         }
         match select(
             &snapshot.keys,
@@ -333,13 +386,16 @@ impl JwksCache {
             }),
             None => {
                 tracing::debug!(kid, alg = algorithm.name(), "no JWK fits the token");
-                Err(Error::Key(match kid {
+                let error = Error::Key(match kid {
                     Some(kid) if snapshot.has_kid(kid) => {
                         format!("the key named by kid does not fit {}", algorithm.name())
                     }
                     Some(_) => "no key matches the token's kid".into(),
                     None => format!("no kid and not exactly one key fits {}", algorithm.name()),
-                }))
+                });
+                let undecided =
+                    kid.is_some_and(|kid| !snapshot.has_kid(kid) && !self.negative_kid_fresh(kid));
+                Err(KeyMiss { error, undecided })
             }
         }
     }
@@ -361,6 +417,15 @@ impl JwksCache {
         if !self.needs_fetch(kid) {
             return;
         }
+        let cache = self.clone();
+        let kid = kid.map(str::to_owned);
+        let refresh = detached(async move { cache.refresh_locked(kid.as_deref()).await });
+        if let Err(err) = refresh.await {
+            tracing::warn!(error = %err, "JWKS refresh failed");
+        }
+    }
+
+    async fn refresh_locked(&self, kid: Option<&str>) {
         let _guard = self.inner.fetch_lock.lock().await;
         if !self.needs_fetch(kid) {
             return;
@@ -422,34 +487,7 @@ impl JwksCache {
     async fn fetch(&self) -> Result<Arc<Snapshot>> {
         *self.inner.last_fetch_attempt.lock() = Some(Instant::now());
         let uri = self.jwks_uri();
-        let max = self.inner.config.max_body_bytes;
-        let mut resp = self
-            .inner
-            .http
-            .get(uri.clone())
-            .timeout(self.inner.config.fetch_timeout)
-            .send()
-            .await
-            .map_err(|e| Error::Http(e.to_string()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(Error::Jwks(format!("JWKS endpoint returned {status}")));
-        }
-        if resp.content_length().is_some_and(|len| len > max as u64) {
-            return Err(Error::Jwks(format!("JWKS body exceeds {max} bytes")));
-        }
-        // Content-Length can lie; the cap is enforced on the bytes read.
-        let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| Error::Jwks(format!("JWKS body unreadable: {e}")))?
-        {
-            if body.len() + chunk.len() > max {
-                return Err(Error::Jwks(format!("JWKS body exceeds {max} bytes")));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = get_capped(&self.inner.http, &uri, &self.inner.config, Error::Jwks).await?;
         self.store(&body, Some(&uri))
     }
 
@@ -484,6 +522,51 @@ impl JwksCache {
     pub fn reset_cooldown(&self) {
         *self.inner.last_fetch_attempt.lock() = None;
     }
+}
+
+/// Spawned, because a fetch cancelled with its caller leaves the cooldown armed and nothing fetched.
+async fn detached<T: Send + 'static>(
+    task: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(task)
+        .await
+        .map_err(|e| Error::Jwks(format!("JWKS fetch task ended early: {e}")))
+}
+
+/// GETs `uri` within `config`'s timeout and body cap; `refuse` wraps what is wrong with the response.
+pub(crate) async fn get_capped(
+    http: &reqwest::Client,
+    uri: &Url,
+    config: &JwksCacheConfig,
+    refuse: fn(String) -> Error,
+) -> Result<Vec<u8>> {
+    let max = config.max_body_bytes;
+    let mut resp = http
+        .get(uri.clone())
+        .timeout(config.fetch_timeout)
+        .send()
+        .await
+        .map_err(|e| Error::Http(e.to_string()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(refuse(format!("{uri} returned {status}")));
+    }
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err(refuse(format!("{uri} body exceeds {max} bytes")));
+    }
+    // Content-Length can lie; the cap is enforced on the bytes read.
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| refuse(format!("{uri} body unreadable: {e}")))?
+    {
+        if body.len() + chunk.len() > max {
+            return Err(refuse(format!("{uri} body exceeds {max} bytes")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Keys `jsonwebtoken` can't parse are skipped; the rest of the set still loads.
@@ -580,7 +663,7 @@ fn rsa_modulus_bits(n: &str) -> usize {
     }
 }
 
-fn aud_contains(aud: Option<&serde_json::Value>, expected: &str) -> bool {
+pub(crate) fn aud_contains(aud: Option<&serde_json::Value>, expected: &str) -> bool {
     match aud {
         Some(serde_json::Value::String(s)) => s == expected,
         Some(serde_json::Value::Array(items)) => items.iter().any(|v| v.as_str() == Some(expected)),
@@ -947,6 +1030,35 @@ mod tests {
             assert!(!task.await.unwrap());
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_cancel_the_fetch() {
+        let rotated = rsa_key().with_kid("rotated");
+        let body = json!({ "keys": [rotated.jwk()] }).to_string();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/jwks")
+            .with_chunked_body(move |w| {
+                std::thread::sleep(Duration::from_millis(500));
+                w.write_all(body.as_bytes())
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let cache = cache(&format!("{}/jwks", server.url()));
+        cache.prime_raw(FAKE_RSA_BODY).unwrap();
+        let token = sign_id_token(&rotated, Some("rotated"), &claims());
+
+        let dropped = tokio::time::timeout(Duration::from_millis(50), verify(&cache, &token));
+        assert!(dropped.await.is_err(), "dropped while the fetch runs");
+
+        let deadline = Instant::now() + JwksCacheConfig::default().refetch_cooldown / 2;
+        while verify(&cache, &token).await.is_err() {
+            assert!(Instant::now() < deadline, "the fetch was cancelled");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        mock.assert_async().await;
     }
 
     #[tokio::test]

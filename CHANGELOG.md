@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.0] - 2026-12-28
+
+### Added
+- `security_event`: `SecurityEventReceiver` verifies the account-deletion notices Forseti sends, with RFC 8935 error codes
+- `FakeIdp::serve_forseti`, `FakeIdp::fail_forseti`, `SecurityEventReceiver::reset_cooldown`, `account_purged_claims` and `sign_security_event` in `test-support`
+
+### Fixed
+- A caller dropped during a JWKS fetch doesn't cancel it, which left the cooldown armed and the keys stale
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

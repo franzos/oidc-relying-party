@@ -1,0 +1,20 @@
+{
+  "forseti_url": "http://forseti.example.com",
+  "client_id": "fixture-client",
+  "oidc_issuer": "http://forseti.example.com/hydra",
+  "sub": "86fdc785-01d5-4239-8a57-b587cc4945b5",
+  "jti": "54a61d86-ec03-42c9-966a-7a6ee8604c37",
+  "notice": "eyJ0eXAiOiJzZWNldmVudCtqd3QiLCJhbGciOiJFZERTQSIsImtpZCI6Inh6czNLYWhadjJGNnlmT0wifQ.eyJpc3MiOiJodHRwOi8vZm9yc2V0aS5leGFtcGxlLmNvbSIsImF1ZCI6ImZpeHR1cmUtY2xpZW50IiwiaWF0IjoxNzk4NDQxNTAzLCJqdGkiOiI1NGE2MWQ4Ni1lYzAzLTQyYzktOTY2YS03YTZlZTg2MDRjMzciLCJzdWJfaWQiOnsiZm9ybWF0IjoiaXNzX3N1YiIsImlzcyI6Imh0dHA6Ly9mb3JzZXRpLmV4YW1wbGUuY29tL2h5ZHJhIiwic3ViIjoiODZmZGM3ODUtMDFkNS00MjM5LThhNTctYjU4N2NjNDk0NWI1In0sImV2ZW50cyI6eyJodHRwczovL3NjaGVtYXMub3BlbmlkLm5ldC9zZWNldmVudC9yaXNjL2V2ZW50LXR5cGUvYWNjb3VudC1wdXJnZWQiOnt9fX0.FEix6Upj86hZUltDzIfb4PKT-8TwUMgHEWHHiBiFpH0LSsIm3LcJ54SSacyGMkFD_p2dm2m_W9qEDKXIxEz0Ag",
+  "jwks": {
+    "keys": [
+      {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "use": "sig",
+        "alg": "EdDSA",
+        "kid": "xzs3KahZv2F6yfOL",
+        "x": "SiKEASCDjrXN7VuOiFDR81P6-m_lVquGmr1RSbcwrCw"
+      }
+    ]
+  }
+}

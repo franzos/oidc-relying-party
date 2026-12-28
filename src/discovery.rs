@@ -475,14 +475,14 @@ impl DiscoveryHandle {
 }
 
 #[derive(Clone, Copy)]
-enum Http {
+pub(crate) enum Http {
     Never,
     Loopback,
     Any,
 }
 
 /// An absolute https URL, or http as far as `http` allows, with a host and no userinfo.
-fn validate_url(raw: &str, http: Http) -> Option<Url> {
+pub(crate) fn validate_url(raw: &str, http: Http) -> Option<Url> {
     let parsed = Url::parse(raw.trim()).ok()?;
     let http_ok = match http {
         Http::Never => false,

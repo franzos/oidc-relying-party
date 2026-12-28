@@ -18,9 +18,13 @@ pub const TOKEN_PATH: &str = "/oauth2/token";
 pub const REVOCATION_PATH: &str = "/oauth2/revoke";
 /// Path [`FakeIdp`] serves its JWKS on.
 pub const JWKS_PATH: &str = "/.well-known/jwks.json";
+/// Path [`FakeIdp::serve_forseti`] serves the notice-signing keys on.
+pub const WEBHOOK_JWKS_PATH: &str = "/.well-known/webhook-jwks.json";
 const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
 
 pub use crate::logout_token::BACKCHANNEL_LOGOUT_EVENT;
+pub use crate::security_event::ACCOUNT_PURGED_EVENT;
+use crate::security_event::CONFIGURATION_PATH;
 
 const RSA_DER: &[u8] = include_bytes!("testdata/test_rsa_priv.der");
 const RSA_JWKS: &str = include_str!("testdata/test_jwks.json");
@@ -164,6 +168,11 @@ pub fn id_token_claims(issuer: &str, client_id: &str, sub: &str, nonce: &str) ->
     })
 }
 
+fn unique_jti() -> String {
+    static JTI: AtomicU64 = AtomicU64::new(0);
+    format!("jti-{}-{}", unix_now(), JTI.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Logout-token claims with a unique `jti`, the back-channel logout event, and
 /// `sub` and `sid` when given.
 #[must_use]
@@ -173,14 +182,13 @@ pub fn logout_token_claims(
     sub: Option<&str>,
     sid: Option<&str>,
 ) -> Value {
-    static JTI: AtomicU64 = AtomicU64::new(0);
     let now = unix_now();
     let mut claims = json!({
         "iss": issuer,
         "aud": client_id,
         "iat": now,
         "exp": now + 120,
-        "jti": format!("jti-{now}-{}", JTI.fetch_add(1, Ordering::Relaxed)),
+        "jti": unique_jti(),
         "events": { BACKCHANNEL_LOGOUT_EVENT: {} },
     });
     if let Some(sub) = sub {
@@ -190,6 +198,32 @@ pub fn logout_token_claims(
         claims["sid"] = json!(sid);
     }
     claims
+}
+
+/// The claims of an account-purged notice as Forseti sends it, with a unique `jti`.
+///
+/// `subject_issuer` is the OIDC issuer that minted `sub`.
+#[must_use]
+pub fn account_purged_claims(
+    forseti_url: &str,
+    client_id: &str,
+    subject_issuer: &str,
+    sub: &str,
+) -> Value {
+    json!({
+        "iss": forseti_url.trim_end_matches('/'),
+        "aud": client_id,
+        "iat": unix_now(),
+        "jti": unique_jti(),
+        "sub_id": { "format": "iss_sub", "iss": subject_issuer, "sub": sub },
+        "events": { ACCOUNT_PURGED_EVENT: {} },
+    })
+}
+
+/// A notice signed with `key`, its `kid` and `typ` `secevent+jwt` in the header.
+#[must_use]
+pub fn sign_security_event(key: &FixtureKey, claims: &Value) -> String {
+    sign_logout_token(key, Some(key.kid()), Some("secevent+jwt"), claims)
 }
 
 /// An ID token signed with `key`, `typ` `JWT`, `kid` in the header when given.
@@ -226,6 +260,7 @@ pub struct FakeIdp {
     algs: Vec<SigningAlgorithm>,
     discovery: mockito::Mock,
     jwks: mockito::Mock,
+    forseti: Vec<mockito::Mock>,
 }
 
 impl FakeIdp {
@@ -240,6 +275,7 @@ impl FakeIdp {
             algs: algs.to_vec(),
             discovery,
             jwks,
+            forseti: Vec::new(),
         }
     }
 
@@ -265,6 +301,29 @@ impl FakeIdp {
     pub async fn set_jwks(&mut self, jwks: &Value) {
         self.jwks.remove_async().await;
         self.jwks = mount_jwks(&mut self.server, jwks).await;
+    }
+
+    /// Serves Forseti's configuration document, and `webhook_jwks` on
+    /// [`WEBHOOK_JWKS_PATH`]; [`Self::url`] is Forseti's URL. A second call replaces both.
+    pub async fn serve_forseti(&mut self, webhook_jwks: &Value) {
+        self.unmount_forseti().await;
+        self.forseti = mount_forseti(&mut self.server, webhook_jwks).await;
+    }
+
+    /// Answers both of Forseti's documents with `status` and an empty body until
+    /// [`Self::serve_forseti`] mounts them again.
+    pub async fn fail_forseti(&mut self, status: usize) {
+        self.unmount_forseti().await;
+        for path in [CONFIGURATION_PATH, WEBHOOK_JWKS_PATH] {
+            let mock = self.server.mock("GET", path).with_status(status);
+            self.forseti.push(mock.create_async().await);
+        }
+    }
+
+    async fn unmount_forseti(&mut self) {
+        for mock in self.forseti.drain(..) {
+            mock.remove_async().await;
+        }
     }
 
     /// The issuer the default discovery document advertises.
@@ -304,6 +363,30 @@ async fn mount_jwks(server: &mut mockito::ServerGuard, jwks: &Value) -> mockito:
         .with_body(jwks.to_string())
         .create_async()
         .await
+}
+
+pub(crate) async fn mount_forseti(
+    server: &mut mockito::Server,
+    webhook_jwks: &Value,
+) -> Vec<mockito::Mock> {
+    let issuer = server.url();
+    let configuration = json!({
+        "issuer": issuer,
+        "webhook_jwks_uri": format!("{issuer}{WEBHOOK_JWKS_PATH}"),
+        "webhook_events_supported": [ACCOUNT_PURGED_EVENT],
+    });
+    let mut mocks = Vec::new();
+    for (path, body) in [
+        (CONFIGURATION_PATH, &configuration),
+        (WEBHOOK_JWKS_PATH, webhook_jwks),
+    ] {
+        let mock = server
+            .mock("GET", path)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string());
+        mocks.push(mock.create_async().await);
+    }
+    mocks
 }
 
 async fn mount_discovery(

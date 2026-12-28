@@ -3,9 +3,9 @@
 //! `openidconnect` verifies an ID token's signature, issuer, audience, expiry and
 //! nonce. This crate adds the rest: discovery kept current on a TTL, a JWKS cache
 //! with strict key selection, the remaining OIDC Core ID-token checks,
-//! back-channel logout-token validation, the end-session URL, RFC 7009
-//! revocation, refresh classification and the error codes an authorization
-//! response may carry.
+//! back-channel logout-token validation, Forseti's account-deletion notices, the
+//! end-session URL, RFC 7009 revocation, refresh classification and the error
+//! codes an authorization response may carry.
 //!
 //! It holds no sessions or storage and depends on no web framework. It makes only
 //! the protocol's HTTP calls. No `openidconnect`, `oauth2` or `jsonwebtoken` type
@@ -24,6 +24,7 @@ pub mod id_token;
 pub mod jwks;
 pub mod logout_token;
 pub mod revocation;
+pub mod security_event;
 pub mod token;
 pub mod unverified;
 
